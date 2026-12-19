@@ -6,7 +6,7 @@ SERVER_ROUTER_DEPS = src/server/core/session.c src/server/core/session.h src/ser
 
 SERVER_ROUTER_OBJS = src/server/net/connection.c src/server/core/session.c src/server/core/rate_limit.c src/server/core/router.c src/server/core/delivery.c src/server/core/delivery_scheduler.c src/server/core/request_cache.c src/server/logging/logger.c src/server/services/auth.c src/server/services/friends.c src/server/services/groups.c src/server/services/messages.c src/server/services/password.c src/server/repos/user_repo.c src/server/repos/friend_repo.c src/server/repos/group_repo.c src/server/repos/message_repo.c src/server/repos/activity_repo.c src/server/db/db.c src/shared/protocol.c src/shared/buffer.c src/shared/frame.c
 
-.PHONY: all server client test test-sanitize test-load clean demo web
+.PHONY: all server client test test-sanitize test-load coverage clean demo web
 
 all: server client
 
@@ -355,6 +355,9 @@ bin/test-system-load-sanitize: tests/unit/test_system_load.c src/server/db/db.c 
 
 demo: all bin/test-demo-scenarios
 	./scripts/run_demo.sh
+
+coverage:
+	./scripts/run_coverage.sh
 
 bin:
 	mkdir -p "$@"
