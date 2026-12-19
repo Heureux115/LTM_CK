@@ -72,6 +72,14 @@ static void test_invalid_json_and_unsafe_strings(void)
     const unsigned char bad_utf8[] = {'{', '"', 'x', '"', ':', '"', 0xc0, 0xaf, '"', '}'};
     const char escaped_nul[] = "{\"v\":1,\"kind\":\"request\",\"type\":\"x\","
                                "\"request_id\":\"1\",\"data\":{\"x\":\"\\u0000\"}}";
+    const char lone_high_surrogate[] = "{\"v\":1,\"kind\":\"request\",\"type\":\"x\","
+                                       "\"request_id\":\"1\",\"data\":{\"x\":\"\\ud800\"}}";
+    const char lone_low_surrogate[] = "{\"v\":1,\"kind\":\"request\",\"type\":\"x\","
+                                      "\"request_id\":\"1\",\"data\":{\"x\":\"\\udfff\"}}";
+    const char broken_surrogate_pair[] = "{\"v\":1,\"kind\":\"request\",\"type\":\"x\","
+                                         "\"request_id\":\"1\",\"data\":{\"x\":\"\\ud83d\\u0041\"}}";
+    const char valid_surrogate_pair[] = "{\"v\":1,\"kind\":\"request\",\"type\":\"system.ping\","
+                                        "\"request_id\":\"1\",\"data\":{\"emoji\":\"\\ud83d\\ude80\"}}";
     const unsigned char bom[] = {0xef, 0xbb, 0xbf, '{', '}'};
     expect_rejected((const unsigned char *)malformed, strlen(malformed),
                     PROTOCOL_INVALID_JSON, "reject truncated JSON");
@@ -83,7 +91,19 @@ static void test_invalid_json_and_unsafe_strings(void)
                     "reject overlong UTF-8");
     expect_rejected((const unsigned char *)escaped_nul, strlen(escaped_nul),
                     PROTOCOL_INVALID_JSON, "reject escaped NUL before cJSON truncates it");
+    expect_rejected((const unsigned char *)lone_high_surrogate, strlen(lone_high_surrogate),
+                    PROTOCOL_INVALID_JSON, "reject lone high UTF-16 surrogate escape");
+    expect_rejected((const unsigned char *)lone_low_surrogate, strlen(lone_low_surrogate),
+                    PROTOCOL_INVALID_JSON, "reject lone low UTF-16 surrogate escape");
+    expect_rejected((const unsigned char *)broken_surrogate_pair, strlen(broken_surrogate_pair),
+                    PROTOCOL_INVALID_JSON, "reject high surrogate not followed by low surrogate");
     expect_rejected(bom, sizeof(bom), PROTOCOL_INVALID_JSON, "reject UTF-8 BOM");
+
+    ProtocolRequest ok_req = {0};
+    check(protocol_parse_request((const unsigned char *)valid_surrogate_pair,
+                                 strlen(valid_surrogate_pair), &ok_req) == PROTOCOL_OK,
+          "accept valid UTF-16 surrogate pair producing valid UTF-8");
+    protocol_request_destroy(&ok_req);
 }
 
 static void test_envelope_limits(void)
@@ -467,6 +487,37 @@ static void test_request_id_parsing_and_cache_errors(void)
     check(err != NULL, "contains error object");
     check(strcmp(cJSON_GetObjectItemCaseSensitive(err, "code")->valuestring, "REQUEST_ID_EXPIRED") == 0,
           "error code is REQUEST_ID_EXPIRED");
+    cJSON_Delete(resp);
+    buffer_consume(&out, out.length);
+
+    /* Kiểm tra RATE_LIMITED (retryable: true + details.retry_after_ms) và server.shutdown */
+    check(protocol_encode_rate_limited_response(&req, 2500, &out) == PROTOCOL_OK &&
+              frame_peek(&out, &view) == FRAME_OK,
+          "encode RATE_LIMITED response");
+    memcpy(json, view.body, view.length);
+    json[view.length] = '\0';
+    resp = cJSON_Parse(json);
+    check(resp != NULL, "RATE_LIMITED response is valid JSON");
+    err = cJSON_GetObjectItemCaseSensitive(resp, "error");
+    const cJSON *retry_after = cJSON_GetObjectItemCaseSensitive(err, "retry_after_ms");
+    check(err != NULL &&
+              strcmp(cJSON_GetObjectItemCaseSensitive(err, "code")->valuestring, "RATE_LIMITED") == 0 &&
+              cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(err, "retryable")) &&
+              cJSON_IsNumber(retry_after) && retry_after->valuedouble == 2500.0,
+          "RATE_LIMITED carries retryable=true and retry_after_ms");
+    cJSON_Delete(resp);
+    buffer_consume(&out, out.length);
+
+    check(protocol_encode_server_shutdown_event("maintenance", 3000, &out) == PROTOCOL_OK &&
+              frame_peek(&out, &view) == FRAME_OK,
+          "encode server.shutdown event");
+    memcpy(json, view.body, view.length);
+    json[view.length] = '\0';
+    resp = cJSON_Parse(json);
+    check(resp != NULL &&
+              strcmp(cJSON_GetObjectItemCaseSensitive(resp, "kind")->valuestring, "event") == 0 &&
+              strcmp(cJSON_GetObjectItemCaseSensitive(resp, "type")->valuestring, "server.shutdown") == 0,
+          "server.shutdown matches event envelope");
     cJSON_Delete(resp);
     buffer_destroy(&out);
     protocol_request_destroy(&req);

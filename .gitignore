@@ -11,8 +11,8 @@
 *.db-journal
 *.log
 *.log.*
-core
-core.*
+/core
+/core.*
 *.swp
 *~
 .DS_Store

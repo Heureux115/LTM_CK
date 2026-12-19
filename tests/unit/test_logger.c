@@ -23,9 +23,15 @@ static void cleanup_test_files(const char *prefix)
     unlink(path);
 }
 
+static void make_pid_log_path(char *buf, size_t size, const char *tag)
+{
+    snprintf(buf, size, "/tmp/test_chat_logger_%s_%ld.log", tag, (long)getpid());
+}
+
 static void test_logger_init_and_close(void)
 {
-    const char *test_path = "/tmp/test_chat_logger_init.log";
+    char test_path[256];
+    make_pid_log_path(test_path, sizeof(test_path), "init");
     cleanup_test_files(test_path);
 
     Logger logger;
@@ -46,7 +52,8 @@ static void test_logger_init_and_close(void)
 
 static void test_logger_format_allowlist(void)
 {
-    const char *test_path = "/tmp/test_chat_logger_format.log";
+    char test_path[256];
+    make_pid_log_path(test_path, sizeof(test_path), "format");
     cleanup_test_files(test_path);
 
     Logger logger;
@@ -55,14 +62,21 @@ static void test_logger_format_allowlist(void)
     int64_t actor = 1001;
     logger_log(&logger, LOG_LEVEL_INFO, 1793712600123LL, &actor, "conn-42", "auth.login", "SUCCESS", "user", "1001", NULL);
     logger_log(&logger, LOG_LEVEL_WARN, 1793712601000LL, &actor, "conn-42", "friend.request.send", "FAILURE", "user", "2002", "ALREADY_FRIENDS");
+    /* Kiểm tra chống log forging (newline / '=' trong chuỗi đầu vào bị thay bằng '_') */
+    logger_log(&logger, LOG_LEVEL_WARN, 1793712602000LL, &actor, "conn\nforged=1", "auth.login", "FAILURE", "user", "1001", "BAD\r\nCODE");
     logger_close(&logger);
 
     FILE *f = fopen(test_path, "r");
     assert(f != NULL);
     char line1[512] = {0};
     char line2[512] = {0};
+    char line3[512] = {0};
+    char line4[512] = {0};
     assert(fgets(line1, sizeof(line1), f) != NULL);
     assert(fgets(line2, sizeof(line2), f) != NULL);
+    assert(fgets(line3, sizeof(line3), f) != NULL);
+    /* Chỉ có đúng 3 dòng log, không bị chèn thêm dòng giả mạo */
+    assert(fgets(line4, sizeof(line4), f) == NULL);
     fclose(f);
 
     /* Kiểm tra trường dòng 1 */
@@ -82,13 +96,18 @@ static void test_logger_format_allowlist(void)
     assert(strstr(line2, "target_id=2002") != NULL);
     assert(strstr(line2, "error_code=ALREADY_FRIENDS") != NULL);
 
+    /* Kiểm tra trường dòng 3 đã được sanitize */
+    assert(strstr(line3, "conn_id=conn_forged_1") != NULL);
+    assert(strstr(line3, "error_code=BAD__CODE") != NULL);
+
     cleanup_test_files(test_path);
     puts("2. test_logger_format_allowlist... PASS");
 }
 
 static void test_logger_redact_secrets(void)
 {
-    const char *test_path = "/tmp/test_chat_logger_redact.log";
+    char test_path[256];
+    make_pid_log_path(test_path, sizeof(test_path), "redact");
     cleanup_test_files(test_path);
 
     Logger logger;
@@ -120,7 +139,8 @@ static void test_logger_redact_secrets(void)
 
 static void test_logger_rotation_size_threshold(void)
 {
-    const char *test_path = "/tmp/test_chat_logger_rotation.log";
+    char test_path[256];
+    make_pid_log_path(test_path, sizeof(test_path), "rotation");
     cleanup_test_files(test_path);
 
     Logger logger;
@@ -176,7 +196,8 @@ static void test_logger_stderr_fallback(void)
 
 static void test_logger_global_singleton(void)
 {
-    const char *test_path = "/tmp/test_chat_logger_global.log";
+    char test_path[256];
+    make_pid_log_path(test_path, sizeof(test_path), "global");
     cleanup_test_files(test_path);
 
     assert(logger_global_init(test_path));

@@ -35,6 +35,8 @@ typedef struct {
     char owner_username[CHAT_USERNAME_MAX_LEN + 1];
     int64_t created_at;
     int64_t closed_at; /* 0 nếu nhóm đang mở (closed_at IS NULL) */
+    bool is_closed;
+    size_t member_count;
 } ChatGroupRecord;
 
 typedef struct {
@@ -100,6 +102,23 @@ GroupRepoResult group_repo_is_member(Database *db,
                                      int64_t group_id,
                                      int64_t user_id,
                                      bool *out_is_member);
+
+/**
+ * Kiểm tra một user có nằm trong bảng group_members (kể cả khi nhóm đã đóng) hay không.
+ */
+GroupRepoResult group_repo_is_in_member_snapshot(Database *db,
+                                                 int64_t group_id,
+                                                 int64_t user_id,
+                                                 bool *out_in_snapshot);
+
+/**
+ * Lấy danh sách lời mời đang pending của một nhóm (phục vụ thông báo hủy khi đóng nhóm).
+ */
+GroupRepoResult group_repo_list_pending_invitations_by_group(Database *db,
+                                                             int64_t group_id,
+                                                             GroupInvitationRecord *out_invs,
+                                                             size_t max_invs,
+                                                             size_t *out_count);
 
 /**
  * Đếm số lượng thành viên hiện tại trong nhóm.

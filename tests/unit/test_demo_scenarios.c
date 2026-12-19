@@ -130,7 +130,8 @@ static void demo_d02_nonblocking_multiclient(void)
 static void demo_d03_account_and_security(void)
 {
     printf("[D03] Đăng ký tài khoản, băm Argon2id và lưu trữ bền vững... ");
-    const char *db_path = "/tmp/test_chat_demo_d03.db";
+    char db_path[256];
+    snprintf(db_path, sizeof(db_path), "/tmp/test_chat_demo_d03_%ld.db", (long)getpid());
     unlink(db_path);
     Database db;
     check(db_open(db_path, &db) == DB_OK, "open db");
@@ -411,7 +412,8 @@ static void demo_d11_group_fanout_and_offline(void)
 static void demo_d12_logging_and_verification(void)
 {
     printf("[D12] Ghi log hoạt động an toàn, che mật khẩu/nội dung và xoay file... ");
-    const char *log_path = "/tmp/test_chat_demo_d12.log";
+    char log_path[256];
+    snprintf(log_path, sizeof(log_path), "/tmp/test_chat_demo_d12_%ld.log", (long)getpid());
     unlink(log_path);
     Logger logger;
     check(logger_init(&logger, log_path, 10240, 3), "init logger");

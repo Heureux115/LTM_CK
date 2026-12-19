@@ -13,12 +13,14 @@
 #include <unistd.h>
 
 #include "server/core/delivery_scheduler.h"
+#include "server/core/rate_limit.h"
 #include "server/core/router.h"
 #include "server/core/session.h"
 #include "server/db/db.h"
 #include "server/logging/logger.h"
 #include "server/net/connection.h"
 #include "server/net/listener.h"
+#include "server/services/password.h"
 #include "shared/limits.h"
 #include "shared/protocol.h"
 
@@ -29,6 +31,16 @@ static void request_stop(int signal_number)
 {
     (void)signal_number;
     stop_requested = 1;
+}
+
+static bool monotonic_ms_now(int64_t *out_ms)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return false;
+    }
+    *out_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return true;
 }
 
 static const char *disconnect_reason(ConnectionReceiveResult result)
@@ -52,6 +64,10 @@ static const char *disconnect_reason(ConnectionReceiveResult result)
         return "heartbeat pong timeout";
     case CONNECTION_RECEIVE_DELIVERY_ACK_TIMEOUT:
         return "delivery ACK timeout";
+    case CONNECTION_RECEIVE_PARTIAL_FRAME_TIMEOUT:
+        return "partial frame timeout";
+    case CONNECTION_RECEIVE_AUTH_TIMEOUT:
+        return "unauthenticated timeout";
     case CONNECTION_RECEIVE_OK:
         return "none";
     }
@@ -64,10 +80,15 @@ typedef struct {
     SessionManager *session_mgr;
 } ServerNotificationContext;
 
-static Connection *find_online_connection(ServerNotificationContext *ctx, int64_t user_id)
+static Connection *find_online_recipient_connection(ServerNotificationContext *ctx,
+                                                    int64_t recipient_user_id)
 {
+    if (ctx == NULL || ctx->connections == NULL || ctx->session_mgr == NULL ||
+        ctx->connection_count == NULL) {
+        return NULL;
+    }
     SessionEntry session;
-    if (session_manager_find_by_user(ctx->session_mgr, user_id, &session) != SESSION_OK) {
+    if (session_manager_find_by_user(ctx->session_mgr, recipient_user_id, &session) != SESSION_OK) {
         return NULL;
     }
     for (size_t i = 0; i < *ctx->connection_count; ++i) {
@@ -75,106 +96,149 @@ static Connection *find_online_connection(ServerNotificationContext *ctx, int64_
         char conn_id[32];
         snprintf(conn_id, sizeof(conn_id), "conn-%d", c->fd);
         if (strcmp(conn_id, session.connection_id) == 0 && c->generation == session.generation) {
+            if (c->peer_eof || c->close_after_flush || c->delivery_fatal_timeout) {
+                return NULL;
+            }
             return c;
         }
     }
     return NULL;
 }
 
-static bool server_dispatch_notification(void *user_data, int64_t recipient_user_id, const ByteBuffer *frame_buf)
+static bool server_dispatch_notification(void *user_data,
+                                         int64_t recipient_user_id,
+                                         const ByteBuffer *frame_buf)
 {
-    ServerNotificationContext *ctx = (ServerNotificationContext *)user_data;
-    if (ctx == NULL || ctx->connections == NULL || ctx->session_mgr == NULL ||
-        ctx->connection_count == NULL || frame_buf == NULL || frame_buf->data == NULL) {
+    if (frame_buf == NULL || frame_buf->data == NULL) {
         return false;
     }
-    Connection *c = find_online_connection(ctx, recipient_user_id);
-    if (c == NULL || c->peer_eof || c->close_after_flush) {
+    Connection *c = find_online_recipient_connection((ServerNotificationContext *)user_data,
+                                                     recipient_user_id);
+    if (c == NULL) {
         return false;
     }
-    if (c->output_offset != 0) {
+    if (c->output_offset > 0) {
         if (buffer_consume(&c->output, c->output_offset) != BUFFER_OK) {
             return false;
         }
         c->output_offset = 0;
     }
+    bool was_empty = (c->output.length == c->output_offset);
     if (buffer_append(&c->output, frame_buf->data, frame_buf->length) == BUFFER_OK) {
-        if (c->output_last_progress_ms == 0) {
-            struct timespec ts;
-            if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-                c->output_last_progress_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-            }
+        if (was_empty && c->output_last_progress_ms == 0) {
+            monotonic_ms_now(&c->output_last_progress_ms);
         }
         return true;
     }
     return false;
 }
 
-static bool server_dispatch_delivery_push(void *user_data,
-                                          int64_t recipient_user_id,
-                                          const char *scope,
-                                          int64_t message_id,
-                                          const ByteBuffer *frame_buf)
+static bool server_dispatch_live_message(void *user_data,
+                                         int64_t recipient_user_id,
+                                         int64_t message_id,
+                                         const char *scope,
+                                         const ByteBuffer *frame_buf)
 {
-    ServerNotificationContext *ctx = (ServerNotificationContext *)user_data;
-    if (ctx == NULL || ctx->connections == NULL || ctx->session_mgr == NULL ||
-        ctx->connection_count == NULL || scope == NULL || message_id <= 0 ||
-        frame_buf == NULL || frame_buf->data == NULL) {
+    if (frame_buf == NULL || frame_buf->data == NULL || scope == NULL || message_id <= 0) {
         return false;
     }
-    Connection *c = find_online_connection(ctx, recipient_user_id);
-    if (c == NULL || c->peer_eof || c->close_after_flush || c->delivery_fatal_timeout) {
+    Connection *c = find_online_recipient_connection((ServerNotificationContext *)user_data,
+                                                     recipient_user_id);
+    if (c == NULL) {
         return false;
     }
-    if (delivery_tracker_has_message(&c->delivery_tracker, message_id, scope) ||
-        delivery_tracker_is_full(&c->delivery_tracker)) {
+    if (delivery_tracker_has_message(&c->delivery_tracker, message_id, scope)) {
+        return true;
+    }
+    /* Tôn trọng cửa sổ 32 tin in-flight và ngưỡng 256 KiB; tin chưa đẩy vẫn an toàn trong SQLite */
+    if (delivery_tracker_is_full(&c->delivery_tracker)) {
         return false;
     }
-    size_t queued = (c->output.length > c->output_offset) ?
-                    (c->output.length - c->output_offset) : 0;
-    if (queued >= CHAT_DELIVERY_OUTPUT_HIGH_WATER_BYTES) {
+    size_t current_queued = (c->output.length > c->output_offset) ?
+                            (c->output.length - c->output_offset) : 0;
+    if (current_queued >= CHAT_DELIVERY_OUTPUT_HIGH_WATER_BYTES) {
         return false;
     }
-    if (c->output_offset != 0) {
+    if (c->output_offset > 0) {
         if (buffer_consume(&c->output, c->output_offset) != BUFFER_OK) {
             return false;
         }
         c->output_offset = 0;
     }
+    bool was_empty = (c->output.length == c->output_offset);
     if (buffer_append(&c->output, frame_buf->data, frame_buf->length) != BUFFER_OK) {
         return false;
     }
     delivery_tracker_add(&c->delivery_tracker, message_id, scope, 1);
-    if (c->output_last_progress_ms == 0) {
-        struct timespec ts;
-        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-            c->output_last_progress_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-        }
+    if (was_empty && c->output_last_progress_ms == 0) {
+        monotonic_ms_now(&c->output_last_progress_ms);
     }
     return true;
 }
 
-static void server_on_delivery_ack(void *user_data,
-                                   const char *connection_id,
-                                   uint64_t connection_generation,
-                                   const char *scope,
-                                   int64_t message_id)
+static void flush_shutdown_events(Connection *connections, size_t connection_count)
 {
-    ServerNotificationContext *ctx = (ServerNotificationContext *)user_data;
-    if (ctx == NULL || ctx->connections == NULL || ctx->connection_count == NULL ||
-        connection_id == NULL || scope == NULL || message_id <= 0) {
+    if (connection_count == 0) {
         return;
     }
-    for (size_t i = 0; i < *ctx->connection_count; ++i) {
-        Connection *c = &ctx->connections[i];
-        if (c->fd < 0 || c->generation != connection_generation) {
+    for (size_t i = 0; i < connection_count; ++i) {
+        Connection *c = &connections[i];
+        if (c->fd < 0) {
             continue;
         }
-        char cid[32];
-        snprintf(cid, sizeof(cid), "conn-%d", c->fd);
-        if (strcmp(cid, connection_id) == 0) {
-            delivery_tracker_on_ack(&c->delivery_tracker, message_id, scope);
-            return;
+        if (c->output_offset > 0 && c->output_offset <= c->output.length) {
+            (void)buffer_consume(&c->output, c->output_offset);
+            c->output_offset = 0;
+        }
+        (void)protocol_encode_server_shutdown_event("maintenance", 3000, &c->output);
+        c->close_after_flush = true;
+    }
+
+    int64_t start_ms = 0;
+    if (!monotonic_ms_now(&start_ms)) {
+        return;
+    }
+    int64_t deadline_ms = start_ms + CHAT_CLOSE_FLUSH_TIMEOUT_MS;
+    struct pollfd pfds[CHAT_MAX_CONNECTIONS];
+
+    for (;;) {
+        int64_t now_ms = 0;
+        if (!monotonic_ms_now(&now_ms) || now_ms >= deadline_ms) {
+            break;
+        }
+        nfds_t active = 0;
+        size_t map_idx[CHAT_MAX_CONNECTIONS];
+        for (size_t i = 0; i < connection_count; ++i) {
+            if (connections[i].fd >= 0 &&
+                connections[i].output.length > connections[i].output_offset) {
+                pfds[active] = (struct pollfd){.fd = connections[i].fd, .events = POLLOUT};
+                map_idx[active] = i;
+                active++;
+            }
+        }
+        if (active == 0) {
+            break;
+        }
+        int timeout_ms = (int)(deadline_ms - now_ms);
+        int rc = poll(pfds, active, timeout_ms > 100 ? 100 : timeout_ms);
+        if (rc <= 0) {
+            if (rc == -1 && errno == EINTR) {
+                continue;
+            }
+            if (rc == -1) {
+                break;
+            }
+            continue;
+        }
+        for (nfds_t k = 0; k < active; ++k) {
+            Connection *c = &connections[map_idx[k]];
+            if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                c->output_offset = c->output.length;
+            } else if (pfds[k].revents & POLLOUT) {
+                if (!connection_flush(c)) {
+                    c->output_offset = c->output.length;
+                }
+            }
         }
     }
 }
@@ -215,12 +279,25 @@ int main(void)
     }
     const char *db_path = resolve_env_or_default("CHAT_DB_PATH", CHAT_DEFAULT_DB_PATH);
     const char *log_path = resolve_env_or_default("CHAT_LOG_PATH", CHAT_DEFAULT_LOG_PATH);
+    const char *disable_rl_env = getenv("CHAT_DISABLE_RATE_LIMIT");
+    bool disable_rate_limit = (disable_rl_env != NULL && strcmp(disable_rl_env, "1") == 0);
 
     puts("TCP Chat Server");
     printf("Configured address: %s:%u\n", bind_host, (unsigned)bind_port);
 
     logger_global_init(log_path);
     log_info("server.start", "SUCCESS", NULL, "none", "network", bind_host);
+
+    if (!password_init()) {
+        fputs("Cannot initialize libsodium\n", stderr);
+        log_error("server.start", "FAILURE", NULL, "none", "crypto", "libsodium", "INIT_FAILED");
+        logger_global_close();
+        return EXIT_FAILURE;
+    }
+    /* Tính sẵn dummy Argon2id hash khi khởi động để không chặn vòng poll() ở login đầu tiên */
+    (void)password_get_dummy_hash();
+
+    signal(SIGPIPE, SIG_IGN);
 
     int listener_fd = listener_open(bind_host, bind_port, CHAT_LISTEN_BACKLOG);
     if (listener_fd == -1) {
@@ -268,6 +345,15 @@ int main(void)
     SessionManager session_mgr;
     session_manager_init(&session_mgr);
 
+    static RateLimiter rate_limiter;
+    rate_limiter_init(&rate_limiter);
+    if (!disable_rate_limit) {
+        router_set_rate_limiter(&rate_limiter);
+    } else {
+        router_set_rate_limiter(NULL);
+        log_info("server.rate_limit", "DISABLED", NULL, "none", "config", "CHAT_DISABLE_RATE_LIMIT");
+    }
+
     /* Mỗi slot đang dùng có một fd và input buffer; pollfds được dựng lại mỗi lượt. */
     Connection connections[CHAT_MAX_CONNECTIONS] = {0};
     size_t connection_count = 0;
@@ -279,7 +365,7 @@ int main(void)
         .session_mgr = &session_mgr
     };
     router_set_notification_dispatcher(server_dispatch_notification, &notif_ctx);
-    router_set_delivery_hooks(server_dispatch_delivery_push, server_on_delivery_ack, &notif_ctx);
+    router_set_message_delivery_dispatcher(server_dispatch_live_message, &notif_ctx);
 
     DeliverySchedulerContext delivery_sched_ctx = {
         .connections = connections,
@@ -328,9 +414,12 @@ int main(void)
             bool close_timed_out = connection_close_timed_out(&connections[index]);
             bool heartbeat_timed_out = connection_heartbeat_timed_out(&connections[index]);
             bool fatal_ack_timed_out = connection_delivery_fatal_timed_out(&connections[index]);
+            bool partial_timed_out = connection_partial_frame_timed_out(&connections[index]);
+            bool unauth_timed_out = connection_unauth_timed_out(&connections[index]);
             if (!(events & (POLLIN | POLLOUT | POLLHUP | POLLERR | POLLNVAL)) &&
                 !connections[index].pending_frame && !output_timed_out &&
                 !close_timed_out && !heartbeat_timed_out && !fatal_ack_timed_out &&
+                !partial_timed_out && !unauth_timed_out &&
                 !(connections[index].close_after_flush &&
                   connections[index].output.length == connections[index].output_offset)) {
                 continue;
@@ -346,6 +435,10 @@ int main(void)
                 result = CONNECTION_RECEIVE_OUTPUT_TIMEOUT;
             } else if (fatal_ack_timed_out) {
                 result = CONNECTION_RECEIVE_DELIVERY_ACK_TIMEOUT;
+            } else if (partial_timed_out) {
+                result = CONNECTION_RECEIVE_PARTIAL_FRAME_TIMEOUT;
+            } else if (unauth_timed_out) {
+                result = CONNECTION_RECEIVE_AUTH_TIMEOUT;
             } else if (events & (POLLERR | POLLNVAL)) {
                 result = CONNECTION_RECEIVE_IO_ERROR;
             } else {
@@ -378,10 +471,9 @@ int main(void)
             if (result == CONNECTION_RECEIVE_OK) {
                 if (connection_needs_heartbeat_ping(&connections[index])) {
                     char nonce[CHAT_HEARTBEAT_NONCE_HEX_LEN + 1];
-                    struct timespec now_ts;
-                    if (clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0 &&
+                    int64_t now_ms = 0;
+                    if (monotonic_ms_now(&now_ms) &&
                         protocol_generate_nonce_hex(nonce, sizeof(nonce))) {
-                        int64_t now_ms = (int64_t)now_ts.tv_sec * 1000 + now_ts.tv_nsec / 1000000;
                         if (connection_queue_heartbeat_ping(
                                 &connections[index], nonce,
                                 now_ms + CHAT_HEARTBEAT_PONG_TIMEOUT_MS)) {
@@ -433,6 +525,9 @@ int main(void)
                     close(client_fd);
                     continue;
                 }
+                char peer_ip[INET_ADDRSTRLEN] = "127.0.0.1";
+                (void)inet_ntop(AF_INET, &peer_address.sin_addr, peer_ip, sizeof(peer_ip));
+                connection_set_peer_ip(&connections[connection_count], peer_ip);
                 connection_set_db(&connections[connection_count], &db);
                 connection_set_session_manager(&connections[connection_count], &session_mgr);
                 if (!connection_queue_ready(&connections[connection_count])) {
@@ -443,26 +538,29 @@ int main(void)
                 ++connection_count;
                 char conn_id_str[32];
                 snprintf(conn_id_str, sizeof(conn_id_str), "conn-%d", client_fd);
-                log_info("transport.accept", "SUCCESS", NULL, conn_id_str, "connection", "ready");
+                log_info("transport.accept", "SUCCESS", NULL, conn_id_str, "connection", peer_ip);
                 puts("Accepted TCP client; connection.ready queued.");
             }
         }
 
-        /* Quét và giao các tin nhắn pending và retry cho tất cả người dùng online */
+        /* Chạy ở MỌI lượt poll() để giao tin offline và retry ACK hết hạn 15s (vá P0-1) */
         delivery_scheduler_tick(&delivery_sched_ctx);
     }
 
-    router_set_delivery_hooks(NULL, NULL, NULL);
-    router_set_notification_dispatcher(NULL, NULL);
-
-    for (size_t index = 0; index < connection_count; ++index) {
-        connection_destroy(&connections[index]);
-    }
-    db_close(&db);
     if (close(listener_fd) == -1) {
         perror("Cannot close listening socket");
         exit_status = EXIT_FAILURE;
     }
+
+    flush_shutdown_events(connections, connection_count);
+
+    for (size_t index = 0; index < connection_count; ++index) {
+        connection_destroy(&connections[index]);
+    }
+    router_set_rate_limiter(NULL);
+    router_set_message_delivery_dispatcher(NULL, NULL);
+    router_set_notification_dispatcher(NULL, NULL);
+    db_close(&db);
     log_info("server.stop", "SUCCESS", NULL, "none", "server", "shutdown");
     logger_global_close();
     puts("Server stopped.");

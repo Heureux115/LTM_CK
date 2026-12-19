@@ -84,6 +84,7 @@ UserRepoResult user_repo_create(Database *db,
     }
 
     int extended_rc = sqlite3_extended_errcode(db->handle);
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
 
     if (rc == SQLITE_CONSTRAINT && (extended_rc == SQLITE_CONSTRAINT_UNIQUE ||
@@ -157,6 +158,7 @@ UserRepoResult user_repo_find_by_username(Database *db,
         return USER_REPO_NOT_FOUND;
     }
 
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
     return USER_REPO_DB_ERROR;
 }
@@ -188,6 +190,7 @@ UserRepoResult user_repo_find_by_id(Database *db,
         return USER_REPO_NOT_FOUND;
     }
 
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
     return USER_REPO_DB_ERROR;
 }
@@ -219,6 +222,7 @@ UserRepoResult user_repo_update_last_seen(Database *db,
         return USER_REPO_OK;
     }
 
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
     return USER_REPO_DB_ERROR;
 }
@@ -242,6 +246,7 @@ UserRepoResult user_repo_count(Database *db, int64_t *out_count) {
         return USER_REPO_OK;
     }
 
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
     return USER_REPO_DB_ERROR;
 }

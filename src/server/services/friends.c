@@ -1,5 +1,6 @@
 #include "server/services/friends.h"
 #include "server/repos/activity_repo.h"
+#include "server/services/password.h"
 #include "server/core/session.h"
 
 #include <stdio.h>
@@ -76,6 +77,7 @@ FriendServiceResult friend_service_send_request(Database *db,
     if (ures != USER_REPO_OK) {
         return FRIEND_SERVICE_STORAGE_ERROR;
     }
+    password_wipe(recipient_user.password_hash, sizeof(recipient_user.password_hash));
 
     /* 4. Kiểm tra cấm tự gửi lời mời theo user_id */
     if (recipient_user.user_id == actor_user_id) {
@@ -121,8 +123,6 @@ FriendServiceResult friend_service_send_request(Database *db,
     /* 8. Ghi nhận audit log */
     char target_str[32];
     snprintf(target_str, sizeof(target_str), "%lld", (long long)recipient_user.user_id);
-    char details_str[64];
-    snprintf(details_str, sizeof(details_str), "{\"friend_request_id\":\"%lld\"}", (long long)new_request_id);
 
     ActivityRepoResult ares = activity_repo_log(
         db, now_ms, ACTIVITY_LEVEL_INFO, &actor_user_id, connection_id,
@@ -134,6 +134,16 @@ FriendServiceResult friend_service_send_request(Database *db,
         return FRIEND_SERVICE_STORAGE_ERROR;
     }
 
+    /* Đọc bản ghi lời mời vừa tạo ngay trong cùng transaction trước khi commit */
+    FriendRequestRecord created_req = {0};
+    if (out_request != NULL) {
+        fres = friend_repo_find_request_by_id(db, new_request_id, &created_req);
+        if (fres != FRIEND_REPO_OK) {
+            db_rollback(db);
+            return FRIEND_SERVICE_STORAGE_ERROR;
+        }
+    }
+
     /* 9. Commit transaction */
     if (db_commit(db) != DB_OK) {
         db_rollback(db);
@@ -142,10 +152,7 @@ FriendServiceResult friend_service_send_request(Database *db,
 
     /* 10. Trả về thông tin lời mời đã tạo và thông tin người nhận */
     if (out_request != NULL) {
-        fres = friend_repo_find_request_by_id(db, new_request_id, out_request);
-        if (fres != FRIEND_REPO_OK) {
-            return FRIEND_SERVICE_STORAGE_ERROR;
-        }
+        *out_request = created_req;
     }
     if (out_recipient != NULL) {
         *out_recipient = recipient_user;
@@ -231,6 +238,8 @@ FriendServiceResult friend_service_accept_request(Database *db,
         user_repo_find_by_id(db, req.recipient_id, &recipient_user) != USER_REPO_OK) {
         return FRIEND_SERVICE_STORAGE_ERROR;
     }
+    password_wipe(sender_user.password_hash, sizeof(sender_user.password_hash));
+    password_wipe(recipient_user.password_hash, sizeof(recipient_user.password_hash));
 
     /* 6. Mở transaction atomic BEGIN IMMEDIATE */
     if (db_begin_immediate(db) != DB_OK) {
@@ -254,13 +263,11 @@ FriendServiceResult friend_service_accept_request(Database *db,
     /* 6.3 Ghi nhận audit log */
     char target_str[32];
     snprintf(target_str, sizeof(target_str), "%lld", (long long)req.sender_id);
-    char details_str[64];
-    snprintf(details_str, sizeof(details_str), "{\"friend_request_id\":\"%lld\"}", (long long)friend_request_id);
 
     ActivityRepoResult ares = activity_repo_log(
         db, now_ms, ACTIVITY_LEVEL_INFO, &actor_user_id, connection_id,
         "friend.request.accept", ACTIVITY_OUTCOME_SUCCESS,
-        ACTIVITY_TARGET_USER, target_str, details_str, NULL);
+        ACTIVITY_TARGET_FRIEND_REQUEST, target_str, NULL, NULL);
 
     if (ares != ACTIVITY_REPO_OK) {
         db_rollback(db);
@@ -290,7 +297,7 @@ FriendServiceResult friend_service_reject_request(Database *db,
                                                   int64_t now_ms,
                                                   int64_t *out_sender_id)
 {
-    if (db == NULL || actor_user_id <= 0 || friend_request_id <= 0) {
+    if (db == NULL || db->handle == NULL || actor_user_id <= 0 || friend_request_id <= 0 || now_ms < 0) {
         return FRIEND_SERVICE_VALIDATION_ERROR;
     }
 
@@ -329,13 +336,11 @@ FriendServiceResult friend_service_reject_request(Database *db,
     /* 4.2 Ghi nhận audit log */
     char target_str[32];
     snprintf(target_str, sizeof(target_str), "%lld", (long long)req.sender_id);
-    char details_str[64];
-    snprintf(details_str, sizeof(details_str), "{\"friend_request_id\":\"%lld\"}", (long long)friend_request_id);
 
     ActivityRepoResult ares = activity_repo_log(
         db, now_ms, ACTIVITY_LEVEL_INFO, &actor_user_id, connection_id,
         "friend.request.reject", ACTIVITY_OUTCOME_SUCCESS,
-        ACTIVITY_TARGET_USER, target_str, details_str, NULL);
+        ACTIVITY_TARGET_FRIEND_REQUEST, target_str, NULL, NULL);
 
     if (ares != ACTIVITY_REPO_OK) {
         db_rollback(db);
@@ -363,7 +368,7 @@ FriendServiceResult friend_service_remove_friend(Database *db,
                                                  UserRecord *out_actor_user,
                                                  UserRecord *out_friend_user)
 {
-    if (db == NULL || actor_user_id <= 0 || friend_user_id <= 0) {
+    if (db == NULL || db->handle == NULL || actor_user_id <= 0 || friend_user_id <= 0 || now_ms < 0) {
         return FRIEND_SERVICE_VALIDATION_ERROR;
     }
 
@@ -374,9 +379,15 @@ FriendServiceResult friend_service_remove_friend(Database *db,
     /* 1. Kiểm tra hai người dùng có tồn tại trong CSDL hay không */
     UserRecord actor_user = {0};
     UserRecord friend_user = {0};
-    if (user_repo_find_by_id(db, actor_user_id, &actor_user) != USER_REPO_OK ||
-        user_repo_find_by_id(db, friend_user_id, &friend_user) != USER_REPO_OK) {
+    UserRepoResult ures1 = user_repo_find_by_id(db, actor_user_id, &actor_user);
+    UserRepoResult ures2 = user_repo_find_by_id(db, friend_user_id, &friend_user);
+    password_wipe(actor_user.password_hash, sizeof(actor_user.password_hash));
+    password_wipe(friend_user.password_hash, sizeof(friend_user.password_hash));
+    if (ures1 == USER_REPO_NOT_FOUND || ures2 == USER_REPO_NOT_FOUND) {
         return FRIEND_SERVICE_NOT_FOUND;
+    }
+    if (ures1 != USER_REPO_OK || ures2 != USER_REPO_OK) {
+        return FRIEND_SERVICE_STORAGE_ERROR;
     }
 
     /* 2. Kiểm tra quan hệ bạn bè có tồn tại hay không */
@@ -440,7 +451,7 @@ FriendServiceResult friend_service_list_friends(Database *db,
                                                 size_t *out_count,
                                                 bool *out_has_more)
 {
-    if (db == NULL || db->handle == NULL || actor_user_id <= 0 || limit == 0 ||
+    if (db == NULL || db->handle == NULL || actor_user_id <= 0 || after_id < 0 || limit == 0 ||
         out_friends == NULL || out_count == NULL || out_has_more == NULL) {
         return FRIEND_SERVICE_INVALID_ARGUMENT;
     }

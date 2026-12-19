@@ -21,6 +21,9 @@ typedef struct {
     int64_t output_last_progress_ms; /* CLOCK_MONOTONIC khi queue bắt đầu/chuyển byte. */
     int64_t close_deadline_ms; /* Hạn xả response cuối trước khi buộc đóng. */
     int64_t last_activity_ms;  /* Mốc CLOCK_MONOTONIC khi nhận byte/frame hợp lệ cuối. */
+    int64_t accepted_at_ms;    /* Mốc CLOCK_MONOTONIC lúc accept để kiểm soát hạn login 60s. */
+    int64_t partial_frame_started_ms; /* Mốc nhận byte đầu của frame dở (hạn 10s chống slowloris). */
+    char peer_ip[46];          /* Địa chỉ IP peer phục vụ rate limit auth theo IP. */
     bool pending_frame;
     bool peer_eof;       /* Peer đã ngừng gửi; vẫn có thể nhận response đang chờ. */
     bool close_after_flush; /* Không nhận request mới sau lỗi nghiêm trọng/close hợp lệ. */
@@ -50,11 +53,15 @@ typedef enum {
     CONNECTION_RECEIVE_OUTPUT_TIMEOUT,
     CONNECTION_RECEIVE_CLOSE_AFTER_FLUSH,
     CONNECTION_RECEIVE_HEARTBEAT_TIMEOUT,
-    CONNECTION_RECEIVE_DELIVERY_ACK_TIMEOUT
+    CONNECTION_RECEIVE_DELIVERY_ACK_TIMEOUT,
+    CONNECTION_RECEIVE_PARTIAL_FRAME_TIMEOUT,
+    CONNECTION_RECEIVE_AUTH_TIMEOUT
 } ConnectionReceiveResult;
 
 /* Bắt đầu với Connection = {0}; thành công mới chuyển quyền sở hữu fd. */
 BufferResult connection_init(Connection *connection, int fd);
+/* Gắn địa chỉ IP peer cho connection. */
+void connection_set_peer_ip(Connection *connection, const char *peer_ip);
 /* Gắn handle database SQLite cho connection. */
 void connection_set_db(Connection *connection, Database *db);
 /* Gắn SessionManager toàn server cho connection. */
@@ -80,6 +87,10 @@ bool connection_close_timed_out(const Connection *connection);
 bool connection_heartbeat_timed_out(const Connection *connection);
 /* Quá 30 giây im lặng không gửi frame/byte: cần server phát heartbeat.ping. */
 bool connection_needs_heartbeat_ping(const Connection *connection);
+/* Giữ frame dở quá 10 giây kể từ byte đầu của frame dở. */
+bool connection_partial_frame_timed_out(const Connection *connection);
+/* Chưa đăng nhập quá 60 giây kể từ khi accept. */
+bool connection_unauth_timed_out(const Connection *connection);
 /* Quá hạn nhận delivery.ack sau 3 lần gửi (kịch bản T37). */
 bool connection_delivery_fatal_timed_out(const Connection *connection);
 void connection_set_delivery_fatal_timeout(Connection *connection, bool timed_out);

@@ -191,6 +191,7 @@ ActivityRepoResult activity_repo_log(Database *db,
         return ACTIVITY_REPO_OK;
     }
 
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
     return ACTIVITY_REPO_DB_ERROR;
 }
@@ -272,6 +273,7 @@ ActivityRepoResult activity_repo_find_by_id(Database *db,
         return ACTIVITY_REPO_NOT_FOUND;
     }
 
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
     return ACTIVITY_REPO_DB_ERROR;
 }
@@ -295,6 +297,7 @@ ActivityRepoResult activity_repo_count(Database *db, int64_t *out_count) {
         return ACTIVITY_REPO_OK;
     }
 
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
     return ACTIVITY_REPO_DB_ERROR;
 }
@@ -320,6 +323,7 @@ ActivityRepoResult activity_repo_count_by_user(Database *db, int64_t user_id, in
         return ACTIVITY_REPO_OK;
     }
 
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
     return ACTIVITY_REPO_DB_ERROR;
 }

@@ -393,6 +393,7 @@ static void server_start(ServerProcess *srv)
         setenv("CHAT_PORT", "0", 1);
         setenv("CHAT_DB_PATH", srv->db_path, 1);
         setenv("CHAT_LOG_PATH", srv->log_path, 1);
+        setenv("CHAT_DISABLE_RATE_LIMIT", "1", 1);
 
         char *const argv[] = {srv->server_bin, NULL};
         execv(srv->server_bin, argv);

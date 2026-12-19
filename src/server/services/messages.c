@@ -5,6 +5,7 @@
 #include "server/repos/friend_repo.h"
 #include "server/repos/message_repo.h"
 #include "server/repos/user_repo.h"
+#include "server/services/password.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,7 +50,7 @@ MessageServiceResult message_service_send_direct(Database *db,
                                                  DirectMessageRecord *out_msg)
 {
     if (db == NULL || db->handle == NULL || sender_id <= 0 || recipient_id <= 0 ||
-        client_msg_id == NULL || body == NULL) {
+        client_msg_id == NULL || body == NULL || now_ms < 0) {
         return MESSAGE_SERVICE_INVALID_ARGUMENT;
     }
 
@@ -85,6 +86,7 @@ MessageServiceResult message_service_send_direct(Database *db,
     /* 4. Kiểm tra sự tồn tại của người nhận trong bảng users */
     UserRecord recipient_user = {0};
     UserRepoResult ures = user_repo_find_by_id(db, recipient_id, &recipient_user);
+    password_wipe(recipient_user.password_hash, sizeof(recipient_user.password_hash));
     if (ures != USER_REPO_OK) {
         db_rollback(db);
         activity_repo_log(db, now_ms, ACTIVITY_LEVEL_WARN, &sender_id, connection_id,
@@ -103,10 +105,16 @@ MessageServiceResult message_service_send_direct(Database *db,
     if (mres == MESSAGE_REPO_IDEMPOTENT_HIT) {
         /* Idempotent hit: đã tồn tại bản ghi giống 100% */
         snprintf(target_id_str, sizeof(target_id_str), "%lld", (long long)msg_rec.message_id);
-        activity_repo_log(db, now_ms, ACTIVITY_LEVEL_INFO, &sender_id, connection_id,
-                          "message.send.idempotent_retry", ACTIVITY_OUTCOME_SUCCESS,
-                          ACTIVITY_TARGET_MESSAGE, target_id_str, NULL, NULL);
-        db_commit(db);
+        if (activity_repo_log(db, now_ms, ACTIVITY_LEVEL_INFO, &sender_id, connection_id,
+                              "message.send.idempotent_retry", ACTIVITY_OUTCOME_SUCCESS,
+                              ACTIVITY_TARGET_MESSAGE, target_id_str, NULL, NULL) != ACTIVITY_REPO_OK) {
+            db_rollback(db);
+            return MESSAGE_SERVICE_STORAGE_ERROR;
+        }
+        if (db_commit(db) != DB_OK) {
+            db_rollback(db);
+            return MESSAGE_SERVICE_STORAGE_ERROR;
+        }
         if (out_msg != NULL) {
             *out_msg = msg_rec;
         }
@@ -139,9 +147,12 @@ MessageServiceResult message_service_send_direct(Database *db,
 
     /* 6. Thành công: Ghi audit log và commit */
     snprintf(target_id_str, sizeof(target_id_str), "%lld", (long long)msg_rec.message_id);
-    activity_repo_log(db, now_ms, ACTIVITY_LEVEL_INFO, &sender_id, connection_id,
-                      "message.send", ACTIVITY_OUTCOME_SUCCESS,
-                      ACTIVITY_TARGET_MESSAGE, target_id_str, NULL, NULL);
+    if (activity_repo_log(db, now_ms, ACTIVITY_LEVEL_INFO, &sender_id, connection_id,
+                          "message.send", ACTIVITY_OUTCOME_SUCCESS,
+                          ACTIVITY_TARGET_MESSAGE, target_id_str, NULL, NULL) != ACTIVITY_REPO_OK) {
+        db_rollback(db);
+        return MESSAGE_SERVICE_STORAGE_ERROR;
+    }
 
     if (db_commit(db) != DB_OK) {
         db_rollback(db);
@@ -171,7 +182,7 @@ MessageServiceResult message_service_ack_delivery(Database *db,
                                                   MessageAckItem *out_acked,
                                                   size_t *out_count)
 {
-    if (db == NULL || db->handle == NULL || recipient_id <= 0 ||
+    if (db == NULL || db->handle == NULL || recipient_id <= 0 || now_ms < 0 ||
         items == NULL || out_acked == NULL || out_count == NULL) {
         return MESSAGE_SERVICE_INVALID_ARGUMENT;
     }
@@ -253,9 +264,12 @@ MessageServiceResult message_service_ack_delivery(Database *db,
     /* 4. Ghi audit log thành công và commit */
     char first_id_str[32] = {0};
     snprintf(first_id_str, sizeof(first_id_str), "%lld", (long long)items[0].message_id);
-    activity_repo_log(db, now_ms, ACTIVITY_LEVEL_INFO, &recipient_id, connection_id,
-                      "message.ack", ACTIVITY_OUTCOME_SUCCESS,
-                      ACTIVITY_TARGET_MESSAGE, first_id_str, NULL, NULL);
+    if (activity_repo_log(db, now_ms, ACTIVITY_LEVEL_INFO, &recipient_id, connection_id,
+                          "message.ack", ACTIVITY_OUTCOME_SUCCESS,
+                          ACTIVITY_TARGET_MESSAGE, first_id_str, NULL, NULL) != ACTIVITY_REPO_OK) {
+        db_rollback(db);
+        return MESSAGE_SERVICE_STORAGE_ERROR;
+    }
 
     if (db_commit(db) != DB_OK) {
         db_rollback(db);
@@ -295,6 +309,7 @@ MessageServiceResult message_service_list_history(Database *db,
     /* 1. Kiểm tra peer_user_id có tồn tại trong bảng users */
     UserRecord peer_user = {0};
     UserRepoResult u_res = user_repo_find_by_id(db, peer_user_id, &peer_user);
+    password_wipe(peer_user.password_hash, sizeof(peer_user.password_hash));
     if (u_res == USER_REPO_NOT_FOUND) {
         return MESSAGE_SERVICE_NOT_FOUND;
     }

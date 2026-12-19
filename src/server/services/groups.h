@@ -156,6 +156,20 @@ GroupServiceResult group_service_leave(Database *db,
                                        size_t *out_snapshot_count,
                                        size_t *out_new_member_count);
 
+GroupServiceResult group_service_leave_ex(Database *db,
+                                          int64_t actor_user_id,
+                                          int64_t group_id,
+                                          const char *connection_id,
+                                          int64_t now_ms,
+                                          bool *out_closed,
+                                          ChatGroupRecord *out_group,
+                                          GroupMemberRecord *out_snapshot_members,
+                                          size_t *out_snapshot_count,
+                                          size_t *out_new_member_count,
+                                          GroupInvitationRecord *out_canceled_invites,
+                                          size_t max_canceled_invites,
+                                          size_t *out_canceled_count);
+
 /* Nghiệp vụ gửi tin nhắn vào nhóm (group.send / W11):
    - actor_user_id: ID người gửi (phải là member của nhóm)
    - group_id: ID của nhóm (nhóm phải đang mở)

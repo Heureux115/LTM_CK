@@ -34,12 +34,16 @@ AuthServiceResult auth_service_register(Database *db,
     /* 3. Pre-check username trùng (tránh hash tốn CPU nếu username đã có) */
     UserRecord existing;
     UserRepoResult find_res = user_repo_find_by_username(db, canonical, &existing);
+    password_wipe(existing.password_hash, sizeof(existing.password_hash));
     if (find_res == USER_REPO_OK) {
         /* Ghi log cảnh báo trùng username */
         activity_repo_log(db, now_ms, ACTIVITY_LEVEL_WARN, NULL, connection_id,
                           "auth.register", ACTIVITY_OUTCOME_FAILURE,
                           ACTIVITY_TARGET_USER, canonical, "USERNAME_TAKEN", NULL);
         return AUTH_SERVICE_USERNAME_TAKEN;
+    }
+    if (find_res != USER_REPO_NOT_FOUND) {
+        return AUTH_SERVICE_STORAGE_ERROR;
     }
 
     /* 4. Băm mật khẩu bằng Argon2id ngoài transaction DB */
@@ -186,8 +190,9 @@ AuthServiceResult auth_service_login(Database *db,
         return AUTH_SERVICE_STORAGE_ERROR;
     }
 
-    /* 5. Xác thực mật khẩu với chuỗi hash trong DB */
+    /* 5. Xác thực mật khẩu với chuỗi hash trong DB rồi xóa ngay hash khỏi RAM */
     PasswordResult verify_res = password_verify(user.password_hash, password, password_len);
+    password_wipe(user.password_hash, sizeof(user.password_hash));
     if (verify_res != PASSWORD_OK) {
         char user_id_str[32];
         snprintf(user_id_str, sizeof(user_id_str), "%lld", (long long)user.user_id);
@@ -258,7 +263,7 @@ AuthServiceResult auth_service_logout(Database *db,
                                       int64_t now_ms,
                                       int64_t *out_user_id)
 {
-    if (session_mgr == NULL || connection_id == NULL) {
+    if (session_mgr == NULL || connection_id == NULL || connection_generation == 0 || now_ms < 0) {
         return AUTH_SERVICE_INVALID_ARGUMENT;
     }
 
@@ -266,27 +271,30 @@ AuthServiceResult auth_service_logout(Database *db,
     if (session_manager_find_by_connection(session_mgr, connection_id, &entry) != SESSION_OK) {
         return AUTH_SERVICE_AUTH_FAILED;
     }
+    if (entry.generation != connection_generation) {
+        return AUTH_SERVICE_INTERNAL_ERROR;
+    }
 
-    int64_t uid = entry.user_id;
+    /* Hủy session trong SessionManager trước khi ghi log best-effort */
+    int64_t uid = 0;
+    SessionResult unbind_res = session_manager_unbind_by_connection(
+        session_mgr, connection_id, connection_generation, &uid);
+    if (unbind_res != SESSION_OK) {
+        return AUTH_SERVICE_INTERNAL_ERROR;
+    }
+
     if (out_user_id != NULL) {
         *out_user_id = uid;
     }
 
-    /* Ghi audit log nếu DB có sẵn */
-    if (db != NULL) {
+    /* Cập nhật last_seen_at và ghi audit log best-effort nếu DB có sẵn */
+    if (db != NULL && db->handle != NULL) {
+        (void)user_repo_update_last_seen(db, uid, now_ms);
         char user_id_str[32];
         snprintf(user_id_str, sizeof(user_id_str), "%lld", (long long)uid);
         activity_repo_log(db, now_ms, ACTIVITY_LEVEL_INFO, &uid, connection_id,
                           "auth.logout", ACTIVITY_OUTCOME_SUCCESS,
                           ACTIVITY_TARGET_USER, user_id_str, NULL, NULL);
-    }
-
-    /* Hủy session trong SessionManager */
-    int64_t dummy_uid = 0;
-    SessionResult unbind_res = session_manager_unbind_by_connection(
-        session_mgr, connection_id, connection_generation, &dummy_uid);
-    if (unbind_res != SESSION_OK && unbind_res != SESSION_NOT_FOUND) {
-        return AUTH_SERVICE_INTERNAL_ERROR;
     }
 
     return AUTH_SERVICE_OK;

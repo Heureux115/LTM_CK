@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,8 +64,11 @@ int main(int argc, char **argv)
     /* 3. Hai tham số: host và port cho chế độ tương tác */
     if (argc == 3) {
         const char *host = argv[1];
-        int port_val = atoi(argv[2]);
-        if (port_val <= 0 || port_val > 65535) {
+        errno = 0;
+        char *endptr = NULL;
+        long port_val = strtol(argv[2], &endptr, 10);
+        if (errno != 0 || endptr == argv[2] || *endptr != '\0' ||
+            port_val <= 0 || port_val > 65535) {
             fprintf(stderr, "Invalid port: %s\n", argv[2]);
             return EXIT_FAILURE;
         }

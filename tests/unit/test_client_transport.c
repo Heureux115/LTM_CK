@@ -721,6 +721,165 @@ static void test_interactive_group_messaging_and_auto_ack(void)
           "group messaging fake server exits cleanly");
 }
 
+static void serve_friends_and_security_client(int listener_fd)
+{
+    int peer_fd = accept(listener_fd, NULL, NULL);
+    if (peer_fd == -1) {
+        _exit(EXIT_FAILURE);
+    }
+
+    /* Gửi connection.ready ghép liền với một event có chứa chuỗi ANSI escape để kiểm tra cả coalescing & lọc terminal */
+    ByteBuffer initial = {0};
+    if (buffer_init(&initial, 512) != BUFFER_OK ||
+        protocol_encode_ready_event(1, &initial) != PROTOCOL_OK) {
+        _exit(EXIT_FAILURE);
+    }
+    const char ansi_evt[] = "{\"v\":1,\"kind\":\"event\",\"type\":\"presence.changed\","
+                            "\"data\":{\"user_id\":\"2\\u001b[31m\",\"online\":true,\"reason\":\"login\",\"at\":1000}}";
+    if (frame_encode(&initial, ansi_evt, strlen(ansi_evt)) != FRAME_OK ||
+        send(peer_fd, initial.data, initial.length, MSG_NOSIGNAL) <= 0) {
+        _exit(EXIT_FAILURE);
+    }
+    buffer_destroy(&initial);
+
+    ByteBuffer input = {0};
+    if (buffer_init(&input, 8192) != BUFFER_OK) {
+        _exit(EXIT_FAILURE);
+    }
+
+    unsigned seen_mask = 0;
+    while (seen_mask != 0x3FFu) {
+        FrameView view = {0};
+        if (frame_peek(&input, &view) == FRAME_OK) {
+            ProtocolRequest req = {0};
+            if (protocol_parse_request(view.body, view.length, &req) != PROTOCOL_OK) {
+                _exit(EXIT_FAILURE);
+            }
+            if (strcmp(req.type, "auth.login") == 0) {
+                const cJSON *pw = cJSON_GetObjectItemCaseSensitive(req.data, "password");
+                if (!cJSON_IsString(pw) || strcmp(pw->valuestring, "Sup3rS3cret\"Pass\\!") != 0) {
+                    _exit(EXIT_FAILURE);
+                }
+                seen_mask |= (1u << 0);
+                ByteBuffer resp = {0};
+                buffer_init(&resp, 256);
+                protocol_encode_login_response(&req, 1, "alice", 30000, 10000, &resp);
+                send(peer_fd, resp.data, resp.length, MSG_NOSIGNAL);
+                buffer_destroy(&resp);
+            } else if (strcmp(req.type, "friend.request.send") == 0) {
+                seen_mask |= (1u << 1);
+            } else if (strcmp(req.type, "friend.request.list") == 0) {
+                seen_mask |= (1u << 2);
+            } else if (strcmp(req.type, "friend.request.accept") == 0) {
+                seen_mask |= (1u << 3);
+            } else if (strcmp(req.type, "friend.request.reject") == 0) {
+                seen_mask |= (1u << 4);
+            } else if (strcmp(req.type, "friend.remove") == 0) {
+                seen_mask |= (1u << 5);
+            } else if (strcmp(req.type, "friend.list") == 0) {
+                seen_mask |= (1u << 6);
+            } else if (strcmp(req.type, "group.create") == 0) {
+                const cJSON *vis = cJSON_GetObjectItemCaseSensitive(req.data, "visibility");
+                if (!cJSON_IsString(vis) || strcmp(vis->valuestring, "private") != 0) {
+                    _exit(EXIT_FAILURE);
+                }
+                seen_mask |= (1u << 7);
+            } else if (strcmp(req.type, "direct.send") == 0) {
+                const cJSON *txt = cJSON_GetObjectItemCaseSensitive(req.data, "text");
+                if (!cJSON_IsString(txt) || strcmp(txt->valuestring, "Quote \"hi\" \\ slash") != 0) {
+                    _exit(EXIT_FAILURE);
+                }
+                seen_mask |= (1u << 8);
+            } else if (strcmp(req.type, "auth.logout") == 0) {
+                seen_mask |= (1u << 9);
+                ByteBuffer resp = {0};
+                buffer_init(&resp, 256);
+                protocol_encode_logout_response(&req, &resp);
+                send(peer_fd, resp.data, resp.length, MSG_NOSIGNAL);
+                buffer_destroy(&resp);
+            }
+            protocol_request_destroy(&req);
+            frame_consume(&input);
+            continue;
+        }
+        unsigned char buf[512];
+        ssize_t n = recv(peer_fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            break;
+        }
+        buffer_append(&input, buf, (size_t)n);
+    }
+
+    buffer_destroy(&input);
+    close(peer_fd);
+    close(listener_fd);
+    _exit(seen_mask == 0x3FFu ? EXIT_SUCCESS : EXIT_FAILURE);
+}
+
+static void test_interactive_friends_logout_and_security(void)
+{
+    uint16_t port = 0;
+    int listener_fd = open_test_listener(&port);
+
+    int pipe_in[2];
+    int pipe_out[2];
+    check(pipe(pipe_in) == 0 && pipe(pipe_out) == 0, "create pipes for security & friends test");
+
+    pid_t server_pid = fork();
+    check(server_pid >= 0, "fork fake server for security & friends test");
+    if (server_pid == 0) {
+        close(pipe_in[0]);
+        close(pipe_in[1]);
+        close(pipe_out[0]);
+        close(pipe_out[1]);
+        serve_friends_and_security_client(listener_fd);
+    }
+    close(listener_fd);
+
+    const char commands[] =
+        "/login alice Sup3rS3cret\"Pass\\!\n"
+        "/friend_request bob\n"
+        "/friend_requests outgoing\n"
+        "/friend_accept 1\n"
+        "/friend_reject 2\n"
+        "/friend_remove 3\n"
+        "/friends\n"
+        "/group_create SecretRoom priv\n"
+        "/send 2 Quote \"hi\" \\ slash\n"
+        "/logout\n";
+    check(write(pipe_in[1], commands, strlen(commands)) == (ssize_t)strlen(commands),
+          "write commands for friends/logout/security test");
+    close(pipe_in[1]);
+
+    ClientTransportResult res = client_interactive_loop("localhost", port, pipe_in[0], pipe_out[1]);
+    check(res == CLIENT_TRANSPORT_OK, "interactive session with localhost, friends & logout succeeds");
+    close(pipe_in[0]);
+    close(pipe_out[1]);
+
+    char output_buf[8192] = {0};
+    ssize_t total_read = 0;
+    ssize_t r;
+    while (total_read < (ssize_t)sizeof(output_buf) - 1 &&
+           (r = read(pipe_out[0], output_buf + total_read, sizeof(output_buf) - 1 - (size_t)total_read)) > 0) {
+        total_read += r;
+    }
+    output_buf[total_read] = '\0';
+    close(pipe_out[0]);
+
+    /* Mật khẩu plaintext tuyệt đối không xuất hiện trên stdout, thay bằng "***" */
+    check(strstr(output_buf, "Sup3rS3cret") == NULL, "plaintext password redacted from client output");
+    check(strstr(output_buf, "\"password\":\"***\"") != NULL, "masked password displayed");
+    /* Chuỗi ANSI escape ESC (0x1b) từ server đã bị lọc thành '?' */
+    check(memchr(output_buf, '\x1b', (size_t)total_read) == NULL, "raw ESC byte sanitized from terminal output");
+    check(strstr(output_buf, "[Presence] user_id=2?[31m is now online") != NULL,
+          "coalesced frame after connection.ready preserved and sanitized");
+
+    int child_status = 0;
+    check(waitpid(server_pid, &child_status, 0) == server_pid &&
+              WIFEXITED(child_status) && WEXITSTATUS(child_status) == EXIT_SUCCESS,
+          "friends & security fake server verified all 10 requests");
+}
+
 int main(void)
 {
     test_roundtrip(false);
@@ -730,6 +889,7 @@ int main(void)
     test_interactive_session();
     test_interactive_messaging_and_auto_ack();
     test_interactive_group_messaging_and_auto_ack();
-    puts("7 client transport tests passed.");
+    test_interactive_friends_logout_and_security();
+    puts("8 client transport tests passed.");
     return EXIT_SUCCESS;
 }

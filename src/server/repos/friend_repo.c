@@ -101,10 +101,16 @@ FriendRepoResult friend_repo_are_friends(Database *db, int64_t u1, int64_t u2, b
     rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) {
         *out_are_friends = true;
+        sqlite3_finalize(stmt);
+        return FRIEND_REPO_OK;
     }
+    if (rc == SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        return FRIEND_REPO_OK;
+    }
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
-
-    return FRIEND_REPO_OK;
+    return FRIEND_REPO_ERR_DB;
 }
 
 FriendRepoResult friend_repo_create_request(Database *db,
@@ -154,8 +160,11 @@ FriendRepoResult friend_repo_create_request(Database *db,
 
     rc = sqlite3_step(stmt);
     if (rc != SQLITE_DONE) {
+        int ext_rc = sqlite3_extended_errcode(db->handle);
+        db_note_sqlite_rc(db, rc);
         sqlite3_finalize(stmt);
-        if (rc == SQLITE_CONSTRAINT) {
+        if (rc == SQLITE_CONSTRAINT && (ext_rc == SQLITE_CONSTRAINT_UNIQUE ||
+                                        ext_rc == SQLITE_CONSTRAINT_PRIMARYKEY)) {
             /* Vi phạm partial unique index (user_low_id, user_high_id) WHERE status = 'pending' */
             return FRIEND_REPO_ERR_PENDING_EXISTS;
         }
@@ -309,22 +318,27 @@ FriendRepoResult friend_repo_resolve_request(Database *db,
         return FRIEND_REPO_ERR_INVALID_ARGUMENT;
     }
 
+    /* Đảm bảo resolved_at >= created_at ngay cả khi đồng hồ hệ thống lùi nhẹ do NTP */
     const char *sql =
-        "UPDATE friend_requests SET status = ?, resolved_at = ? "
+        "UPDATE friend_requests "
+        "SET status = ?, resolved_at = CASE WHEN ? >= created_at THEN ? ELSE created_at END "
         "WHERE friend_request_id = ? AND status = 'pending';";
 
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db->handle, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
+        db_note_sqlite_rc(db, rc);
         return FRIEND_REPO_ERR_DB;
     }
 
     sqlite3_bind_text(stmt, 1, friend_request_status_to_string(new_status), -1, SQLITE_STATIC);
     sqlite3_bind_int64(stmt, 2, resolved_at);
-    sqlite3_bind_int64(stmt, 3, request_id);
+    sqlite3_bind_int64(stmt, 3, resolved_at);
+    sqlite3_bind_int64(stmt, 4, request_id);
 
     rc = sqlite3_step(stmt);
     if (rc != SQLITE_DONE) {
+        db_note_sqlite_rc(db, rc);
         sqlite3_finalize(stmt);
         return FRIEND_REPO_ERR_DB;
     }
@@ -368,8 +382,11 @@ FriendRepoResult friend_repo_create_friendship(Database *db,
 
     rc = sqlite3_step(stmt);
     if (rc != SQLITE_DONE) {
+        int ext_rc = sqlite3_extended_errcode(db->handle);
+        db_note_sqlite_rc(db, rc);
         sqlite3_finalize(stmt);
-        if (rc == SQLITE_CONSTRAINT) {
+        if (rc == SQLITE_CONSTRAINT && (ext_rc == SQLITE_CONSTRAINT_UNIQUE ||
+                                        ext_rc == SQLITE_CONSTRAINT_PRIMARYKEY)) {
             return FRIEND_REPO_ERR_ALREADY_EXISTS;
         }
         return FRIEND_REPO_ERR_DB;
@@ -427,7 +444,8 @@ FriendRepoResult friend_repo_list_friends(Database *db,
                                          size_t *out_count,
                                          bool *out_has_more)
 {
-    if (db == NULL || db->handle == NULL || user_id <= 0 || limit == 0 ||
+    if (db == NULL || db->handle == NULL || user_id <= 0 || after_friend_id < 0 ||
+        limit == 0 || limit > 1024 ||
         out_friends == NULL || out_count == NULL || out_has_more == NULL) {
         return FRIEND_REPO_ERR_INVALID_ARGUMENT;
     }
@@ -495,7 +513,8 @@ FriendRepoResult friend_repo_list_requests(Database *db,
                                           size_t *out_count,
                                           bool *out_has_more)
 {
-    if (db == NULL || db->handle == NULL || user_id <= 0 || limit == 0 ||
+    if (db == NULL || db->handle == NULL || user_id <= 0 || after_request_id < 0 ||
+        limit == 0 || limit > 1024 ||
         out_reqs == NULL || out_count == NULL || out_has_more == NULL) {
         return FRIEND_REPO_ERR_INVALID_ARGUMENT;
     }

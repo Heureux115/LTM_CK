@@ -24,6 +24,46 @@ bool message_repo_validate_client_msg_id(const char *client_msg_id)
     return true;
 }
 
+static bool is_valid_utf8_bytes(const unsigned char *bytes, size_t length)
+{
+    for (size_t index = 0; index < length;) {
+        unsigned char first = bytes[index];
+        if (first <= 0x7f) {
+            ++index;
+            continue;
+        }
+        size_t following = 0;
+        if (first >= 0xc2 && first <= 0xdf) {
+            following = 1;
+        } else if (first >= 0xe0 && first <= 0xef) {
+            following = 2;
+        } else if (first >= 0xf0 && first <= 0xf4) {
+            following = 3;
+        } else {
+            return false;
+        }
+        if (following > length - index - 1) {
+            return false;
+        }
+        unsigned char second = bytes[index + 1];
+        if ((second < 0x80 || second > 0xbf) ||
+            (first == 0xe0 && second < 0xa0) ||
+            (first == 0xed && second > 0x9f) ||
+            (first == 0xf0 && second < 0x90) ||
+            (first == 0xf4 && second > 0x8f)) {
+            return false;
+        }
+        for (size_t offset = 2; offset <= following; ++offset) {
+            unsigned char b = bytes[index + offset];
+            if (b < 0x80 || b > 0xbf) {
+                return false;
+            }
+        }
+        index += following + 1;
+    }
+    return true;
+}
+
 bool message_repo_validate_body(const char *body, size_t *out_len)
 {
     if (body == NULL) {
@@ -31,6 +71,16 @@ bool message_repo_validate_body(const char *body, size_t *out_len)
     }
     size_t len = strlen(body);
     if (len < CHAT_MESSAGE_BODY_MIN_BYTES || len > CHAT_MESSAGE_BODY_MAX_BYTES) {
+        return false;
+    }
+    const unsigned char *u = (const unsigned char *)body;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char ch = u[i];
+        if ((ch < 0x20 && ch != '\n' && ch != '\t') || ch == 0x7f) {
+            return false;
+        }
+    }
+    if (!is_valid_utf8_bytes(u, len)) {
         return false;
     }
     if (out_len != NULL) {
@@ -321,7 +371,8 @@ MessageRepoResult message_repo_list_pending_after(Database *db,
                                                   DirectMessageRecord *out_msgs,
                                                   size_t *out_count)
 {
-    if (db == NULL || db->handle == NULL || recipient_id <= 0 || limit == 0 || out_msgs == NULL || out_count == NULL) {
+    if (db == NULL || db->handle == NULL || recipient_id <= 0 || after_message_id < 0 ||
+        limit == 0 || limit > 1024 || out_msgs == NULL || out_count == NULL) {
         return MESSAGE_REPO_ERR_INVALID_ARGUMENT;
     }
     *out_count = 0;
@@ -381,7 +432,8 @@ MessageRepoResult message_repo_list_history(Database *db,
                                            size_t *out_count,
                                            bool *out_has_more)
 {
-    if (db == NULL || db->handle == NULL || u1 <= 0 || u2 <= 0 || u1 == u2 || limit == 0 ||
+    if (db == NULL || db->handle == NULL || u1 <= 0 || u2 <= 0 || u1 == u2 ||
+        after_message_id < 0 || limit == 0 || limit > 1024 ||
         out_msgs == NULL || out_count == NULL || out_has_more == NULL) {
         return MESSAGE_REPO_ERR_INVALID_ARGUMENT;
     }
@@ -391,26 +443,30 @@ MessageRepoResult message_repo_list_history(Database *db,
     const char *sql =
         "SELECT dm.message_id, dm.sender_id, u_s.username, dm.recipient_id, u_r.username, "
         "       dm.client_msg_id, dm.body, dm.created_at, dm.delivered_at "
-        "FROM direct_messages dm "
+        "FROM ("
+        "    SELECT * FROM direct_messages WHERE sender_id = ? AND recipient_id = ? AND message_id > ? "
+        "    UNION ALL "
+        "    SELECT * FROM direct_messages WHERE sender_id = ? AND recipient_id = ? AND message_id > ? "
+        ") dm "
         "LEFT JOIN users u_s ON dm.sender_id = u_s.user_id "
         "LEFT JOIN users u_r ON dm.recipient_id = u_r.user_id "
-        "WHERE ((dm.sender_id = ? AND dm.recipient_id = ?) OR (dm.sender_id = ? AND dm.recipient_id = ?)) "
-        "  AND dm.message_id > ? "
         "ORDER BY dm.message_id ASC "
         "LIMIT ?;";
 
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db->handle, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
+        db_note_sqlite_rc(db, rc);
         return MESSAGE_REPO_ERR_DB;
     }
 
     sqlite3_bind_int64(stmt, 1, u1);
     sqlite3_bind_int64(stmt, 2, u2);
-    sqlite3_bind_int64(stmt, 3, u2);
-    sqlite3_bind_int64(stmt, 4, u1);
-    sqlite3_bind_int64(stmt, 5, after_message_id);
-    sqlite3_bind_int64(stmt, 6, (int64_t)(limit + 1));
+    sqlite3_bind_int64(stmt, 3, after_message_id);
+    sqlite3_bind_int64(stmt, 4, u2);
+    sqlite3_bind_int64(stmt, 5, u1);
+    sqlite3_bind_int64(stmt, 6, after_message_id);
+    sqlite3_bind_int64(stmt, 7, (int64_t)(limit + 1));
 
     size_t count = 0;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
@@ -633,8 +689,21 @@ MessageRepoResult message_repo_insert_group(Database *db,
     sqlite3_bind_int64(stmt, 5, created_at);
 
     rc = sqlite3_step(stmt);
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) {
+        if (rc == SQLITE_CONSTRAINT) {
+            find_res = message_repo_find_group_by_client_msg_id(db, sender_id, client_msg_id, &existing);
+            if (find_res == MESSAGE_REPO_OK) {
+                if (existing.group_id == group_id && strcmp(existing.body, body) == 0) {
+                    if (out_msg != NULL) {
+                        *out_msg = existing;
+                    }
+                    return MESSAGE_REPO_IDEMPOTENT_HIT;
+                }
+                return MESSAGE_REPO_ERR_IDEMPOTENCY_CONFLICT;
+            }
+        }
         return MESSAGE_REPO_ERR_DB;
     }
 
@@ -645,6 +714,7 @@ MessageRepoResult message_repo_insert_group(Database *db,
         "SELECT user_id FROM group_members WHERE group_id = ? AND user_id != ? ORDER BY user_id ASC;";
     rc = sqlite3_prepare_v2(db->handle, get_members_sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
+        db_note_sqlite_rc(db, rc);
         return MESSAGE_REPO_ERR_DB;
     }
     sqlite3_bind_int64(stmt, 1, group_id);
@@ -656,6 +726,7 @@ MessageRepoResult message_repo_insert_group(Database *db,
     sqlite3_stmt *rec_stmt = NULL;
     int rc_rec = sqlite3_prepare_v2(db->handle, insert_rec_sql, -1, &rec_stmt, NULL);
     if (rc_rec != SQLITE_OK) {
+        db_note_sqlite_rc(db, rc_rec);
         sqlite3_finalize(stmt);
         return MESSAGE_REPO_ERR_DB;
     }
@@ -668,7 +739,9 @@ MessageRepoResult message_repo_insert_group(Database *db,
         sqlite3_bind_int64(rec_stmt, 1, new_msg_id);
         sqlite3_bind_int64(rec_stmt, 2, rec_id);
 
-        if (sqlite3_step(rec_stmt) != SQLITE_DONE) {
+        int step_rec = sqlite3_step(rec_stmt);
+        if (step_rec != SQLITE_DONE) {
+            db_note_sqlite_rc(db, step_rec);
             sqlite3_finalize(rec_stmt);
             sqlite3_finalize(stmt);
             return MESSAGE_REPO_ERR_DB;
@@ -678,6 +751,12 @@ MessageRepoResult message_repo_insert_group(Database *db,
             out_recipient_ids[rec_count] = rec_id;
         }
         rec_count++;
+    }
+    if (rc != SQLITE_DONE) {
+        db_note_sqlite_rc(db, rc);
+        sqlite3_finalize(rec_stmt);
+        sqlite3_finalize(stmt);
+        return MESSAGE_REPO_ERR_DB;
     }
     sqlite3_finalize(rec_stmt);
     sqlite3_finalize(stmt);
@@ -702,31 +781,37 @@ MessageRepoResult message_repo_mark_group_delivered(Database *db,
         return MESSAGE_REPO_ERR_INVALID_ARGUMENT;
     }
 
-    /* 1. Kiểm tra message_id có tồn tại trong group_messages */
-    const char *check_msg_sql = "SELECT 1 FROM group_messages WHERE message_id = ?;";
+    /* 1. Kiểm tra message_id có tồn tại trong group_messages và lấy created_at */
+    const char *check_msg_sql = "SELECT created_at FROM group_messages WHERE message_id = ?;";
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db->handle, check_msg_sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
+        db_note_sqlite_rc(db, rc);
         return MESSAGE_REPO_ERR_DB;
     }
     sqlite3_bind_int64(stmt, 1, message_id);
     rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
     if (rc != SQLITE_ROW) {
+        db_note_sqlite_rc(db, rc);
+        sqlite3_finalize(stmt);
         return (rc == SQLITE_DONE) ? MESSAGE_REPO_ERR_NOT_FOUND : MESSAGE_REPO_ERR_DB;
     }
+    int64_t created_at = sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
 
     /* 2. Kiểm tra recipient_id có receipt trong group_message_recipients hay không */
     const char *find_rec_sql =
         "SELECT delivered_at FROM group_message_recipients WHERE message_id = ? AND recipient_id = ?;";
     rc = sqlite3_prepare_v2(db->handle, find_rec_sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
+        db_note_sqlite_rc(db, rc);
         return MESSAGE_REPO_ERR_DB;
     }
     sqlite3_bind_int64(stmt, 1, message_id);
     sqlite3_bind_int64(stmt, 2, recipient_id);
     rc = sqlite3_step(stmt);
     if (rc != SQLITE_ROW) {
+        db_note_sqlite_rc(db, rc);
         sqlite3_finalize(stmt);
         return (rc == SQLITE_DONE) ? MESSAGE_REPO_ERR_FORBIDDEN : MESSAGE_REPO_ERR_DB;
     }
@@ -739,19 +824,22 @@ MessageRepoResult message_repo_mark_group_delivered(Database *db,
         return MESSAGE_REPO_OK;
     }
 
-    /* 3. Cập nhật delivered_at */
+    /* 3. Cập nhật delivered_at (bảo đảm >= created_at) */
+    int64_t eff_delivered_at = (delivered_at >= created_at) ? delivered_at : created_at;
     const char *update_sql =
         "UPDATE group_message_recipients SET delivered_at = ? "
         "WHERE message_id = ? AND recipient_id = ? AND delivered_at IS NULL;";
     rc = sqlite3_prepare_v2(db->handle, update_sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
+        db_note_sqlite_rc(db, rc);
         return MESSAGE_REPO_ERR_DB;
     }
-    sqlite3_bind_int64(stmt, 1, delivered_at);
+    sqlite3_bind_int64(stmt, 1, eff_delivered_at);
     sqlite3_bind_int64(stmt, 2, message_id);
     sqlite3_bind_int64(stmt, 3, recipient_id);
 
     rc = sqlite3_step(stmt);
+    db_note_sqlite_rc(db, rc);
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) {
         return MESSAGE_REPO_ERR_DB;
@@ -769,7 +857,8 @@ MessageRepoResult message_repo_list_pending_group_after(Database *db,
     if (out_count != NULL) {
         *out_count = 0;
     }
-    if (db == NULL || db->handle == NULL || recipient_id <= 0 || out_msgs == NULL || out_count == NULL) {
+    if (db == NULL || db->handle == NULL || recipient_id <= 0 || after_message_id < 0 ||
+        out_msgs == NULL || out_count == NULL) {
         return MESSAGE_REPO_ERR_INVALID_ARGUMENT;
     }
     if (limit == 0 || limit > 32) {

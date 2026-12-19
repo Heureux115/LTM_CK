@@ -41,13 +41,6 @@ static void check(bool condition, const char *msg)
     }
 }
 
-static int64_t get_time_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 static size_t get_open_fd_count(void)
 {
     DIR *d = opendir("/proc/self/fd");
@@ -190,23 +183,23 @@ static void test_t56_1000_cycles_resource_and_leak_audit(void)
         size_t processed = 0;
         check(connection_receive(&c, &processed) == CONNECTION_RECEIVE_OK, "login recv");
         check(connection_flush(&c), "login flush");
-        char login_resp_ok = 0;
         char *login_resp = read_raw_frame(s[1]);
         check(login_resp != NULL, "read login resp");
         cJSON *login_json = cJSON_Parse(login_resp);
+        bool login_ok = (login_json != NULL &&
+                         cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(login_json, "ok")));
         if (login_json != NULL) {
-            login_resp_ok = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(login_json, "ok"));
             cJSON_Delete(login_json);
         }
         free(login_resp);
-        check(login_resp_ok != 0, "login resp ok is true");
+        check(login_ok, "login resp ok must be true");
 
-        /* 2. Direct message send */
+        /* 2. Direct message send (đúng khóa chuẩn protocol v1 "text") */
         char send_req[512];
         snprintf(send_req, sizeof(send_req),
                  "{\"v\":1,\"kind\":\"request\",\"type\":\"direct.send\",\"request_id\":\"2\","
-                 "\"data\":{\"recipient_user_id\":\"%lld\",\"client_msg_id\":\"%032x\",\"text\":\"Cycle message %d\"}}",
-                 (long long)bob.user_id, (unsigned)cycle, cycle);
+                 "\"data\":{\"recipient_user_id\":\"%lld\",\"client_msg_id\":\"%032d\",\"text\":\"Cycle message %d\"}}",
+                 (long long)bob.user_id, cycle, cycle);
         send_raw_frame(s[1], send_req);
         check(connection_receive(&c, &processed) == CONNECTION_RECEIVE_OK, "send recv");
         check(connection_flush(&c), "send flush");
@@ -269,12 +262,60 @@ typedef struct {
     int client_fd;
     Connection conn;
     int64_t user_id;
+    uint64_t next_req_id;
     char username[32];
 } BenchmarkClient;
 
+typedef struct {
+    BenchmarkClient *clients;
+    int count;
+    SessionManager *sm;
+} BenchDispatchCtx;
+
+static Connection *find_bench_conn(BenchDispatchCtx *ctx, int64_t user_id)
+{
+    SessionEntry se;
+    if (session_manager_find_by_user(ctx->sm, user_id, &se) != SESSION_OK) {
+        return NULL;
+    }
+    for (int i = 0; i < ctx->count; ++i) {
+        char cid[32];
+        snprintf(cid, sizeof(cid), "conn-%d", ctx->clients[i].conn.fd);
+        if (strcmp(cid, se.connection_id) == 0 &&
+            ctx->clients[i].conn.generation == se.generation) {
+            return &ctx->clients[i].conn;
+        }
+    }
+    return NULL;
+}
+
+static bool bench_dispatch_notification(void *user_data, int64_t recipient_user_id, const ByteBuffer *frame_buf)
+{
+    Connection *c = find_bench_conn((BenchDispatchCtx *)user_data, recipient_user_id);
+    if (c == NULL) {
+        return false;
+    }
+    return buffer_append(&c->output, frame_buf->data, frame_buf->length) == BUFFER_OK;
+}
+
+static bool bench_dispatch_live_message(void *user_data, int64_t recipient_user_id,
+                                        int64_t message_id, const char *scope,
+                                        const ByteBuffer *frame_buf)
+{
+    Connection *c = find_bench_conn((BenchDispatchCtx *)user_data, recipient_user_id);
+    if (c == NULL || delivery_tracker_is_full(&c->delivery_tracker)) {
+        return false;
+    }
+    if (buffer_append(&c->output, frame_buf->data, frame_buf->length) != BUFFER_OK) {
+        return false;
+    }
+    delivery_tracker_add(&c->delivery_tracker, message_id, scope, 1);
+    return true;
+}
+
 static void test_t59_concurrency_load_and_latency_p95(void)
 {
-    puts("2. test_t59_concurrency_load_and_latency_p95: tải đồng thời 50 client và đo p95...");
+    puts("2. test_t59_concurrency_load_and_latency_p95: tải đồng thời 50 client và đo p95 E2E...");
 
     Database db;
     check(db_open(":memory:", &db) == DB_OK, "open memory db");
@@ -287,6 +328,10 @@ static void test_t59_concurrency_load_and_latency_p95(void)
     BenchmarkClient clients[50];
     const char *pw = "Password123!";
 
+    BenchDispatchCtx dctx = {.clients = clients, .count = CLIENT_COUNT, .sm = &sm};
+    router_set_notification_dispatcher(bench_dispatch_notification, &dctx);
+    router_set_message_delivery_dispatcher(bench_dispatch_live_message, &dctx);
+
     /* 1. Đăng ký và kết nối 50 clients */
     for (int i = 0; i < CLIENT_COUNT; ++i) {
         snprintf(clients[i].username, sizeof(clients[i].username), "bench_user_%02d", i);
@@ -294,6 +339,7 @@ static void test_t59_concurrency_load_and_latency_p95(void)
         check(auth_service_register(&db, clients[i].username, pw, strlen(pw), "conn-bench", 1000, &u) == AUTH_SERVICE_OK,
               "reg bench user");
         clients[i].user_id = u.user_id;
+        clients[i].next_req_id = 1;
 
         int s[2];
         check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, s) == 0, "sockpair bench");
@@ -306,15 +352,15 @@ static void test_t59_concurrency_load_and_latency_p95(void)
         /* Login */
         char login_req[256];
         snprintf(login_req, sizeof(login_req),
-                 "{\"v\":1,\"kind\":\"request\",\"type\":\"auth.login\",\"request_id\":\"1\","
+                 "{\"v\":1,\"kind\":\"request\",\"type\":\"auth.login\",\"request_id\":\"%llu\","
                  "\"data\":{\"username\":\"%s\",\"password\":\"%s\"}}",
-                 clients[i].username, pw);
+                 (unsigned long long)clients[i].next_req_id++, clients[i].username, pw);
         send_raw_frame(clients[i].client_fd, login_req);
         size_t processed = 0;
         check(connection_receive(&clients[i].conn, &processed) == CONNECTION_RECEIVE_OK, "login recv bench");
         check(connection_flush(&clients[i].conn), "login flush bench");
         char *resp = read_raw_frame(clients[i].client_fd);
-        check(resp != NULL, "read login resp bench");
+        check(resp != NULL && strstr(resp, "\"ok\":true") != NULL, "read login resp bench ok:true");
         free(resp);
     }
 
@@ -324,9 +370,10 @@ static void test_t59_concurrency_load_and_latency_p95(void)
               "friendship pair");
     }
 
-    /* 3. Gửi 500 tin nhắn qua lại và đo latency */
+    /* 3. Gửi 500 tin nhắn E2E (direct.send -> direct.message push -> delivery.ack) và đo latency */
     double latencies[500];
-    int64_t bench_start_ms = get_time_ms();
+    struct timespec bench_t0, bench_t1;
+    clock_gettime(CLOCK_MONOTONIC, &bench_t0);
 
     for (int m = 0; m < MESSAGES_TO_SEND; ++m) {
         int sender_idx = (m * 2) % CLIENT_COUNT;
@@ -337,32 +384,62 @@ static void test_t59_concurrency_load_and_latency_p95(void)
 
         char send_req[512];
         snprintf(send_req, sizeof(send_req),
-                 "{\"v\":1,\"kind\":\"request\",\"type\":\"direct.send\",\"request_id\":\"%d\","
-                 "\"data\":{\"recipient_user_id\":\"%lld\",\"client_msg_id\":\"%032x\",\"text\":\"Bench payload %d\"}}",
-                 m + 2, (long long)clients[recip_idx].user_id, (unsigned)m, m);
+                 "{\"v\":1,\"kind\":\"request\",\"type\":\"direct.send\",\"request_id\":\"%llu\","
+                 "\"data\":{\"recipient_user_id\":\"%lld\",\"client_msg_id\":\"%032d\",\"text\":\"Bench payload %d\"}}",
+                 (unsigned long long)clients[sender_idx].next_req_id++,
+                 (long long)clients[recip_idx].user_id, m, m);
         send_raw_frame(clients[sender_idx].client_fd, send_req);
 
         size_t processed = 0;
         check(connection_receive(&clients[sender_idx].conn, &processed) == CONNECTION_RECEIVE_OK, "send recv");
         check(connection_flush(&clients[sender_idx].conn), "send flush");
         char *resp = read_raw_frame(clients[sender_idx].client_fd);
-        check(resp != NULL, "read send resp");
-        cJSON *resp_json = cJSON_Parse(resp);
-        bool resp_ok = (resp_json != NULL &&
-                        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(resp_json, "ok")));
-        if (resp_json != NULL) {
-            cJSON_Delete(resp_json);
-        }
+        check(resp != NULL && strstr(resp, "\"ok\":true") != NULL, "read send resp ok:true");
+
+        /* Trích message_id và xác nhận người nhận đọc được direct.message + gửi delivery.ack */
+        cJSON *resp_doc = cJSON_Parse(resp);
+        check(resp_doc != NULL, "parse send resp json");
+        const cJSON *rdata = cJSON_GetObjectItemCaseSensitive(resp_doc, "data");
+        const cJSON *mid_item = cJSON_GetObjectItemCaseSensitive(rdata, "message_id");
+        check(cJSON_IsString(mid_item) && mid_item->valuestring != NULL, "extract message_id");
+        char mid_str[32];
+        snprintf(mid_str, sizeof(mid_str), "%s", mid_item->valuestring);
+        cJSON_Delete(resp_doc);
         free(resp);
-        check(resp_ok, "direct.send bench response must be ok=true");
+
+        check(connection_flush(&clients[recip_idx].conn), "recip event flush");
+        char *evt = read_raw_frame(clients[recip_idx].client_fd);
+        check(evt != NULL && strstr(evt, "\"direct.message\"") != NULL, "recip received direct.message");
+        free(evt);
+
+        char ack_req[256];
+        snprintf(ack_req, sizeof(ack_req),
+                 "{\"v\":1,\"kind\":\"request\",\"type\":\"delivery.ack\",\"request_id\":\"%llu\","
+                 "\"data\":{\"messages\":[{\"scope\":\"direct\",\"message_id\":\"%s\"}]}}",
+                 (unsigned long long)clients[recip_idx].next_req_id++, mid_str);
+        send_raw_frame(clients[recip_idx].client_fd, ack_req);
+        check(connection_receive(&clients[recip_idx].conn, &processed) == CONNECTION_RECEIVE_OK, "ack recv");
+        check(connection_flush(&clients[recip_idx].conn), "ack flush");
+        char *ack_resp = read_raw_frame(clients[recip_idx].client_fd);
+        check(ack_resp != NULL && strstr(ack_resp, "\"ok\":true") != NULL, "read ack resp ok:true");
+        free(ack_resp);
+        check(delivery_tracker_count(&clients[recip_idx].conn.delivery_tracker) == 0,
+              "delivery tracker slot released after ACK");
 
         clock_gettime(CLOCK_MONOTONIC, &t1);
-        double latency_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1000000.0;
+        double latency_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                            (double)(t1.tv_nsec - t0.tv_nsec) / 1000000.0;
         latencies[m] = latency_ms;
     }
 
-    int64_t total_time_ms = get_time_ms() - bench_start_ms;
-    double throughput_mps = (double)MESSAGES_TO_SEND / ((double)total_time_ms / 1000.0);
+    clock_gettime(CLOCK_MONOTONIC, &bench_t1);
+    double elapsed_ms = (double)(bench_t1.tv_sec - bench_t0.tv_sec) * 1000.0 +
+                        (double)(bench_t1.tv_nsec - bench_t0.tv_nsec) / 1000000.0;
+    double elapsed_sec = elapsed_ms / 1000.0;
+    if (elapsed_sec < 1e-6) {
+        elapsed_sec = 1e-6;
+    }
+    double throughput_mps = (double)MESSAGES_TO_SEND / elapsed_sec;
 
     /* Sắp xếp mảng độ trễ để tính phân vị */
     qsort(latencies, MESSAGES_TO_SEND, sizeof(double), compare_latencies);
@@ -371,8 +448,8 @@ static void test_t59_concurrency_load_and_latency_p95(void)
     double p99 = latencies[(int)(MESSAGES_TO_SEND * 0.99)];
     double max_lat = latencies[MESSAGES_TO_SEND - 1];
 
-    printf("   [T59 Tải & Độ trễ] Tổng tin nhắn: %d, Thời gian: %lld ms, Thông lượng: %.1f msg/s\n",
-           MESSAGES_TO_SEND, (long long)total_time_ms, throughput_mps);
+    printf("   [T59 Tải & Độ trễ E2E] Tổng tin nhắn: %d, Thời gian: %.2f ms, Thông lượng: %.1f msg/s\n",
+           MESSAGES_TO_SEND, elapsed_ms, throughput_mps);
     printf("   [T59 Phân vị Độ trễ] p50: %.3f ms | p95: %.3f ms | p99: %.3f ms | Max: %.3f ms\n",
            p50, p95, p99, max_lat);
 
@@ -384,9 +461,11 @@ static void test_t59_concurrency_load_and_latency_p95(void)
         close(clients[i].client_fd);
         connection_destroy(&clients[i].conn);
     }
+    router_set_message_delivery_dispatcher(NULL, NULL);
+    router_set_notification_dispatcher(NULL, NULL);
 
     db_close(&db);
-    puts("   => T59: PASS (50 clients đồng thời, p95 độ trễ vượt xa tiêu chuẩn).");
+    puts("   => T59: PASS (50 clients đồng thời, p95 độ trễ E2E vượt xa tiêu chuẩn).");
 }
 
 int main(void)

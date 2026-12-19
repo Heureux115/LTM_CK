@@ -11,6 +11,7 @@
 
 #include "server/core/router.h"
 #include "server/repos/activity_repo.h"
+#include "server/repos/user_repo.h"
 #include "shared/frame.h"
 #include "shared/limits.h"
 #include "shared/protocol.h"
@@ -49,6 +50,11 @@ static ConnectionReceiveResult process_frames(Connection *connection, size_t *fr
     while (*frames_processed < CHAT_FRAMES_PER_CONNECTION_TURN) {
         frame_result = frame_peek(&connection->input, &view);
         if (frame_result == FRAME_NEED_MORE) {
+            if (connection->input.length == 0) {
+                connection->partial_frame_started_ms = 0;
+            } else if (connection->partial_frame_started_ms == 0) {
+                monotonic_milliseconds(&connection->partial_frame_started_ms);
+            }
             connection->pending_frame = false;
             return CONNECTION_RECEIVE_OK;
         }
@@ -90,6 +96,7 @@ static ConnectionReceiveResult process_frames(Connection *connection, size_t *fr
             if (frame_consume(&connection->input) != FRAME_OK) {
                 return CONNECTION_RECEIVE_INVALID_FRAME;
             }
+            connection->partial_frame_started_ms = 0;
             ++*frames_processed;
             if (connection->close_after_flush) {
                 connection->pending_frame = false;
@@ -102,14 +109,16 @@ static ConnectionReceiveResult process_frames(Connection *connection, size_t *fr
         char conn_id[32];
         snprintf(conn_id, sizeof(conn_id), "conn-%d", connection->fd);
         /* Router đọc JSON và xếp frame response; networking không biết type nghiệp vụ. */
-        RouterResult routed = router_handle_frame(view.body, view.length,
-                                                   &connection->output,
-                                                   &connection->request_cache,
-                                                   &connection->high_water_request_id,
-                                                   connection->db,
-                                                   connection->session_mgr,
-                                                   conn_id,
-                                                   connection->generation);
+        RouterResult routed = router_handle_frame_ex(view.body, view.length,
+                                                     &connection->output,
+                                                     &connection->request_cache,
+                                                     &connection->high_water_request_id,
+                                                     connection->db,
+                                                     connection->session_mgr,
+                                                     conn_id,
+                                                     connection->generation,
+                                                     &connection->delivery_tracker,
+                                                     connection->peer_ip);
         if (routed != ROUTER_OK && routed != ROUTER_CLOSE_AFTER_FLUSH) {
             return router_to_receive_result(routed);
         }
@@ -120,6 +129,7 @@ static ConnectionReceiveResult process_frames(Connection *connection, size_t *fr
         if (frame_consume(&connection->input) != FRAME_OK) {
             return CONNECTION_RECEIVE_INVALID_FRAME;
         }
+        connection->partial_frame_started_ms = 0;
         monotonic_milliseconds(&connection->last_activity_ms);
         ++*frames_processed;
         if (routed == ROUTER_CLOSE_AFTER_FLUSH) {
@@ -139,6 +149,11 @@ static ConnectionReceiveResult process_frames(Connection *connection, size_t *fr
     frame_result = frame_peek(&connection->input, &view);
     if (frame_result == FRAME_INVALID_LENGTH || frame_result == FRAME_INVALID_ARGUMENT) {
         return CONNECTION_RECEIVE_INVALID_FRAME;
+    }
+    if (connection->input.length == 0) {
+        connection->partial_frame_started_ms = 0;
+    } else if (frame_result == FRAME_NEED_MORE && connection->partial_frame_started_ms == 0) {
+        monotonic_milliseconds(&connection->partial_frame_started_ms);
     }
     connection->pending_frame = frame_result == FRAME_OK;
     return CONNECTION_RECEIVE_OK;
@@ -165,6 +180,8 @@ BufferResult connection_init(Connection *connection, int fd)
     connection->output_offset = 0;
     connection->output_last_progress_ms = 0;
     connection->close_deadline_ms = 0;
+    connection->partial_frame_started_ms = 0;
+    connection->peer_ip[0] = '\0';
     connection->pending_frame = false;
     connection->peer_eof = false;
     connection->close_after_flush = false;
@@ -183,8 +200,23 @@ BufferResult connection_init(Connection *connection, int fd)
     connection->generation = ++global_connection_generation;
     request_cache_init(&connection->request_cache);
     delivery_tracker_init(&connection->delivery_tracker);
-    monotonic_milliseconds(&connection->last_activity_ms);
+    int64_t now_ms = 0;
+    monotonic_milliseconds(&now_ms);
+    connection->last_activity_ms = now_ms;
+    connection->accepted_at_ms = now_ms;
     return BUFFER_OK;
+}
+
+void connection_set_peer_ip(Connection *connection, const char *peer_ip)
+{
+    if (connection == NULL) {
+        return;
+    }
+    if (peer_ip == NULL) {
+        connection->peer_ip[0] = '\0';
+        return;
+    }
+    snprintf(connection->peer_ip, sizeof(connection->peer_ip), "%s", peer_ip);
 }
 
 void connection_set_db(Connection *connection, Database *db)
@@ -399,40 +431,77 @@ bool connection_needs_heartbeat_ping(const Connection *connection)
     return now_ms - connection->last_activity_ms >= CHAT_HEARTBEAT_IDLE_TIMEOUT_MS;
 }
 
+bool connection_partial_frame_timed_out(const Connection *connection)
+{
+    if (connection == NULL || connection->fd < 0 || connection->close_after_flush ||
+        connection->input.length == 0 || connection->partial_frame_started_ms == 0) {
+        return false;
+    }
+    int64_t now_ms;
+    if (!monotonic_milliseconds(&now_ms)) {
+        return true;
+    }
+    return now_ms - connection->partial_frame_started_ms >= CHAT_PARTIAL_FRAME_TIMEOUT_MS;
+}
+
+bool connection_unauth_timed_out(const Connection *connection)
+{
+    if (connection == NULL || connection->fd < 0 || connection->close_after_flush ||
+        connection->accepted_at_ms == 0 || connection->session_mgr == NULL) {
+        return false;
+    }
+    char conn_id[32];
+    snprintf(conn_id, sizeof(conn_id), "conn-%d", connection->fd);
+    int64_t uid = 0;
+    if (session_manager_is_connection_authenticated(connection->session_mgr, conn_id, &uid)) {
+        return false;
+    }
+    int64_t now_ms;
+    if (!monotonic_milliseconds(&now_ms)) {
+        return true;
+    }
+    return now_ms - connection->accepted_at_ms >= CHAT_UNAUTHENTICATED_TIMEOUT_MS;
+}
+
 void connection_destroy(Connection *connection)
 {
     if (connection == NULL) {
         return;
     }
 
-    if (connection->session_mgr != NULL && connection->fd >= 0) {
+    if (connection->fd >= 0) {
         char conn_id[32];
         snprintf(conn_id, sizeof(conn_id), "conn-%d", connection->fd);
-        int64_t unbind_uid = 0;
-        SessionResult unbind_res = session_manager_unbind_by_connection(
-            connection->session_mgr, conn_id, connection->generation, &unbind_uid);
-        if (unbind_res == SESSION_OK && connection->db != NULL) {
-            struct timespec now;
-            int64_t now_ms = 0;
-            if (clock_gettime(CLOCK_REALTIME, &now) == 0) {
-                now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-            }
-            char uid_str[32];
-            snprintf(uid_str, sizeof(uid_str), "%lld", (long long)unbind_uid);
-            activity_repo_log(connection->db, now_ms, ACTIVITY_LEVEL_INFO, &unbind_uid,
-                              conn_id, "connection.disconnect", ACTIVITY_OUTCOME_SUCCESS,
-                              ACTIVITY_TARGET_CONNECTION, uid_str, NULL, NULL);
+        router_notify_connection_closed(conn_id);
 
-            const char *reason = "eof";
-            if (connection->heartbeat_outstanding && connection_heartbeat_timed_out(connection)) {
-                reason = "timeout";
-            } else if (connection->close_after_flush) {
-                reason = "quit";
+        if (connection->session_mgr != NULL) {
+            int64_t unbind_uid = 0;
+            SessionResult unbind_res = session_manager_unbind_by_connection(
+                connection->session_mgr, conn_id, connection->generation, &unbind_uid);
+            if (unbind_res == SESSION_OK && connection->db != NULL) {
+                struct timespec now;
+                int64_t now_ms = 0;
+                if (clock_gettime(CLOCK_REALTIME, &now) == 0) {
+                    now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+                }
+                (void)user_repo_update_last_seen(connection->db, unbind_uid, now_ms);
+                char uid_str[32];
+                snprintf(uid_str, sizeof(uid_str), "%lld", (long long)unbind_uid);
+                activity_repo_log(connection->db, now_ms, ACTIVITY_LEVEL_INFO, &unbind_uid,
+                                  conn_id, "connection.disconnect", ACTIVITY_OUTCOME_SUCCESS,
+                                  ACTIVITY_TARGET_CONNECTION, uid_str, NULL, NULL);
+
+                const char *reason = "eof";
+                if (connection->heartbeat_outstanding && connection_heartbeat_timed_out(connection)) {
+                    reason = "timeout";
+                } else if (connection->close_after_flush) {
+                    reason = "quit";
+                }
+                router_broadcast_presence(connection->db, connection->session_mgr,
+                                          unbind_uid, false, reason, now_ms);
             }
-            router_broadcast_presence(connection->db, connection->session_mgr,
-                                      unbind_uid, false, reason, now_ms);
+            connection->session_mgr = NULL;
         }
-        connection->session_mgr = NULL;
     }
 
     if (connection->input.data != NULL) {
@@ -446,6 +515,9 @@ void connection_destroy(Connection *connection)
     connection->output_last_progress_ms = 0;
     connection->close_deadline_ms = 0;
     connection->last_activity_ms = 0;
+    connection->accepted_at_ms = 0;
+    connection->partial_frame_started_ms = 0;
+    connection->peer_ip[0] = '\0';
     connection->pending_frame = false;
     connection->peer_eof = false;
     connection->close_after_flush = false;

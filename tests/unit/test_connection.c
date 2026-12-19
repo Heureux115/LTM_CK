@@ -12,7 +12,13 @@
 
 #include <cjson/cJSON.h>
 
+#include "server/core/delivery_scheduler.h"
+#include "server/core/rate_limit.h"
+#include "server/core/router.h"
 #include "server/net/connection.h"
+#include "server/repos/friend_repo.h"
+#include "server/repos/message_repo.h"
+#include "server/repos/user_repo.h"
 #include "shared/frame.h"
 #include "shared/limits.h"
 #include "shared/protocol.h"
@@ -398,13 +404,16 @@ static void test_echo_output_limit(void)
     int peer_fd;
     size_t frames_processed = 0;
     unsigned char maximum_body[65536] = {0};
+    unsigned char tail_body[65460] = {0};
     ByteBuffer new_frame = {0};
 
     open_test_connection(&connection, &peer_fd);
     make_ping_frame(&new_frame, 1);
-    check(frame_encode(&connection.output, maximum_body, sizeof(maximum_body)) == FRAME_OK &&
-              frame_encode(&connection.output, maximum_body, sizeof(maximum_body)) == FRAME_OK,
-          "fill fixed-capacity diagnostic echo queue");
+    while (frame_encode(&connection.output, maximum_body, sizeof(maximum_body)) == FRAME_OK) {
+    }
+    check(frame_encode(&connection.output, tail_body, sizeof(tail_body)) == FRAME_OK &&
+              connection.output.capacity - connection.output.length < 32,
+          "fill fixed-capacity 1 MiB output queue");
     send_bytes(peer_fd, new_frame.data, new_frame.length);
     check(connection_receive(&connection, &frames_processed) ==
               CONNECTION_RECEIVE_OUTPUT_FULL && frames_processed == 0,
@@ -982,6 +991,180 @@ static void test_request_cache_eviction(void)
     check(close(peer_fd) == 0, "close peer after eviction test");
 }
 
+static void test_partial_frame_and_unauth_timeouts(void)
+{
+    Connection connection = {0};
+    int peer_fd = -1;
+    open_test_connection(&connection, &peer_fd);
+
+    SessionManager sm;
+    session_manager_init(&sm);
+    connection_set_session_manager(&connection, &sm);
+
+    /* 1. Partial frame slowloris timeout (10s) không bị reset khi nhỏ giọt thêm byte */
+    ByteBuffer frame = {0};
+    make_ping_frame(&frame, 1);
+    send_bytes(peer_fd, frame.data, 2);
+    size_t processed = 0;
+    check(connection_receive(&connection, &processed) == CONNECTION_RECEIVE_OK &&
+              processed == 0 && connection.partial_frame_started_ms > 0 &&
+              !connection_partial_frame_timed_out(&connection),
+          "partial frame starts slowloris timer");
+
+    int64_t artificial_start = test_monotonic_milliseconds() - CHAT_PARTIAL_FRAME_TIMEOUT_MS - 500;
+    connection.partial_frame_started_ms = artificial_start;
+    /* Nhỏ giọt thêm 1 byte vẫn chưa đủ frame -> mốc thời gian đầu KHÔNG được reset */
+    send_bytes(peer_fd, frame.data + 2, 1);
+    check(connection_receive(&connection, &processed) == CONNECTION_RECEIVE_OK &&
+              processed == 0 && connection.partial_frame_started_ms == artificial_start &&
+              connection_partial_frame_timed_out(&connection),
+          "trickle byte does not reset partial frame deadline");
+
+    /* Gửi nốt phần còn lại của frame -> xóa trạng thái timeout frame dở */
+    send_bytes(peer_fd, frame.data + 3, frame.length - 3);
+    check(connection_receive(&connection, &processed) == CONNECTION_RECEIVE_OK &&
+              processed == 1 && connection.partial_frame_started_ms == 0 &&
+              !connection_partial_frame_timed_out(&connection),
+          "completing frame clears partial frame timer");
+    buffer_destroy(&frame);
+
+    /* 2. Unauthenticated timeout (60s) */
+    check(!connection_unauth_timed_out(&connection), "fresh unauthenticated connection is valid");
+    connection.accepted_at_ms = test_monotonic_milliseconds() - CHAT_UNAUTHENTICATED_TIMEOUT_MS - 100;
+    check(connection_unauth_timed_out(&connection), "unauthenticated connection > 60s times out");
+
+    char conn_id[32];
+    snprintf(conn_id, sizeof(conn_id), "conn-%d", connection.fd);
+    check(session_manager_bind(&sm, 100, conn_id, connection.generation, 1000) == SESSION_OK,
+          "bind authenticated session");
+    check(!connection_unauth_timed_out(&connection),
+          "authenticated connection is exempt from 60s unauthenticated timeout");
+
+    connection_destroy(&connection);
+    check(close(peer_fd) == 0, "close peer after timeout tests");
+}
+
+static void test_rate_limiter_canonical_cache_and_escaped_delivery(void)
+{
+    Database db = {0};
+    check(db_open(":memory:", &db) == DB_OK, "open memory db");
+    SessionManager sm;
+    session_manager_init(&sm);
+
+    int64_t u1 = 0, u2 = 0;
+    check(user_repo_create(&db, "alice_conn", "h1", 1000, &u1) == USER_REPO_OK &&
+              user_repo_create(&db, "bob_conn", "h2", 1000, &u2) == USER_REPO_OK &&
+              friend_repo_create_friendship(&db, u1, u2, 1000) == FRIEND_REPO_OK,
+          "seed two friends");
+
+    Connection conn = {0};
+    int peer_fd = -1;
+    open_test_connection(&conn, &peer_fd);
+    connection_set_db(&conn, &db);
+    connection_set_session_manager(&conn, &sm);
+    char conn_id[32];
+    snprintf(conn_id, sizeof(conn_id), "conn-%d", conn.fd);
+    check(session_manager_bind(&sm, u1, conn_id, conn.generation, 1000) == SESSION_OK, "bind u1");
+
+    /* 1. So sánh RequestCache độc lập thứ tự key JSON */
+    const char req_a[] = "{\"v\":1,\"kind\":\"request\",\"type\":\"friend.list\","
+                         "\"request_id\":\"1\",\"data\":{\"limit\":2,\"after_id\":\"0\"}}";
+    const char req_b[] = "{\"v\":1,\"kind\":\"request\",\"type\":\"friend.list\","
+                         "\"request_id\":\"1\",\"data\":{\"after_id\":\"0\",\"limit\":2}}";
+    ByteBuffer f = {0};
+    check(buffer_init(&f, 256) == BUFFER_OK && frame_encode(&f, req_a, strlen(req_a)) == FRAME_OK, "enc a");
+    send_bytes(peer_fd, f.data, f.length);
+    buffer_destroy(&f);
+    size_t processed = 0;
+    check(connection_receive(&conn, &processed) == CONNECTION_RECEIVE_OK && processed == 1, "recv a");
+    buffer_consume(&conn.output, conn.output.length);
+
+    check(buffer_init(&f, 256) == BUFFER_OK && frame_encode(&f, req_b, strlen(req_b)) == FRAME_OK, "enc b");
+    send_bytes(peer_fd, f.data, f.length);
+    buffer_destroy(&f);
+    check(connection_receive(&conn, &processed) == CONNECTION_RECEIVE_OK && processed == 1, "recv b");
+    FrameView view = {0};
+    check(frame_peek(&conn.output, &view) == FRAME_OK, "peek cached resp");
+    cJSON *doc = cJSON_ParseWithLength((const char *)view.body, view.length);
+    check(doc != NULL && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(doc, "ok")),
+          "reordered keys replay cached ok:true response instead of REQUEST_ID_REUSED");
+    cJSON_Delete(doc);
+    buffer_consume(&conn.output, conn.output.length);
+
+    /* 2. Kiểm tra chặn tràn số IEEE-754 / UB trên ID và limit */
+    const char bad_num_id[] = "{\"v\":1,\"kind\":\"request\",\"type\":\"direct.history\","
+                              "\"request_id\":\"2\",\"data\":{\"peer_user_id\":1e30,\"limit\":1e30}}";
+    const char overflow_i64_id[] = "{\"v\":1,\"kind\":\"request\",\"type\":\"direct.history\","
+                                   "\"request_id\":\"3\",\"data\":{\"peer_user_id\":\"9223372036854775808\"}}";
+    check(buffer_init(&f, 512) == BUFFER_OK &&
+              frame_encode(&f, bad_num_id, strlen(bad_num_id)) == FRAME_OK &&
+              frame_encode(&f, overflow_i64_id, strlen(overflow_i64_id)) == FRAME_OK,
+          "encode overflow ID/limit frames");
+    send_bytes(peer_fd, f.data, f.length);
+    buffer_destroy(&f);
+    check(connection_receive(&conn, &processed) == CONNECTION_RECEIVE_OK && processed == 2, "recv overflow");
+    check_error_frame(&conn.output, 0, "response", "direct.history", "2", "VALIDATION_ERROR");
+    check_error_frame(&conn.output, 1, "response", "direct.history", "3", "VALIDATION_ERROR");
+    buffer_consume(&conn.output, conn.output.length);
+
+    /* 3. Kiểm tra giao tin nhắn 4096 ký tự '"' (nở JSON > 8 KiB) + giải phóng DeliveryTracker khi ACK */
+    char heavy_quotes[4097];
+    memset(heavy_quotes, '"', 4096);
+    heavy_quotes[4096] = '\0';
+    DirectMessageRecord dm = {0};
+    check(message_repo_insert_direct(&db, u2, u1, "0123456789abcdef0123456789abcdef",
+                                     heavy_quotes, 1005, &dm) == MESSAGE_REPO_OK,
+          "insert 4096-quote message");
+    check(delivery_scheduler_schedule_user(&conn, u1, &db, 8) == 1 &&
+              delivery_tracker_count(&conn.delivery_tracker) == 1,
+          "scheduler encodes >8 KiB escaped direct.message without poison-pill failure");
+    buffer_consume(&conn.output, conn.output.length);
+
+    char ack_json[256];
+    snprintf(ack_json, sizeof(ack_json),
+             "{\"v\":1,\"kind\":\"request\",\"type\":\"delivery.ack\",\"request_id\":\"4\","
+             "\"data\":{\"messages\":[{\"scope\":\"direct\",\"message_id\":\"%lld\"}]}}",
+             (long long)dm.message_id);
+    check(buffer_init(&f, 512) == BUFFER_OK && frame_encode(&f, ack_json, strlen(ack_json)) == FRAME_OK, "enc ack");
+    send_bytes(peer_fd, f.data, f.length);
+    buffer_destroy(&f);
+    check(connection_receive(&conn, &processed) == CONNECTION_RECEIVE_OK && processed == 1 &&
+              delivery_tracker_count(&conn.delivery_tracker) == 0,
+          "delivery.ack immediately releases slot from connection DeliveryTracker");
+    buffer_consume(&conn.output, conn.output.length);
+
+    /* 4. Kiểm tra RateLimiter trả RATE_LIMITED và đóng sau 5 vi phạm */
+    RateLimiter rl;
+    rate_limiter_init(&rl);
+    router_set_rate_limiter(&rl);
+    for (unsigned rid = 10; rid < 50; ++rid) {
+        make_ping_frame(&f, rid);
+        send_bytes(peer_fd, f.data, f.length);
+        buffer_destroy(&f);
+        check(connection_receive(&conn, &processed) == CONNECTION_RECEIVE_OK, "burst ping");
+        buffer_consume(&conn.output, conn.output.length);
+    }
+    /* Burst 40 đã cạn: 5 lần vi phạm liên tiếp trả RATE_LIMITED và lần thứ 5 kích hoạt close_after_flush */
+    for (int v = 1; v <= 5; ++v) {
+        make_ping_frame(&f, 100);
+        send_bytes(peer_fd, f.data, f.length);
+        buffer_destroy(&f);
+        check(connection_receive(&conn, &processed) == CONNECTION_RECEIVE_OK && processed == 1, "rate limit recv");
+        check(conn.high_water_request_id == 49, "RATE_LIMITED does not burn retryable request_id");
+        if (v < 5) {
+            check(!conn.close_after_flush, "connection stays open under 5 violations");
+        } else {
+            check(conn.close_after_flush, "5th violation triggers close_after_flush");
+        }
+        buffer_consume(&conn.output, conn.output.length);
+    }
+    router_set_rate_limiter(NULL);
+
+    connection_destroy(&conn);
+    check(close(peer_fd) == 0, "close peer");
+    db_close(&db);
+}
+
 int main(void)
 {
     test_fragmented_header_and_body();
@@ -1002,6 +1185,8 @@ int main(void)
     test_idle_heartbeat_detection();
     test_high_water_and_request_cache();
     test_request_cache_eviction();
-    puts("18 connection tests passed.");
+    test_partial_frame_and_unauth_timeouts();
+    test_rate_limiter_canonical_cache_and_escaped_delivery();
+    puts("20 connection tests passed.");
     return EXIT_SUCCESS;
 }

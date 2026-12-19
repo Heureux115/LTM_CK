@@ -27,14 +27,13 @@ static size_t schedule_direct(Connection *conn, int64_t user_id, Database *db, s
     DirectMessageRecord pending_msgs[CHAT_DELIVERY_INFLIGHT_MAX_SLOTS];
     size_t pending_count = 0;
     MessageRepoResult mres = message_repo_list_pending_after(
-        db, user_id, conn->delivery_cursor_message_id,
-        CHAT_DELIVERY_INFLIGHT_MAX_SLOTS, pending_msgs, &pending_count);
+        db, user_id, conn->delivery_cursor_message_id, batch_cap, pending_msgs, &pending_count);
     if (mres != MESSAGE_REPO_OK || pending_count == 0) {
         return 0;
     }
 
     size_t scheduled = 0;
-    for (size_t i = 0; i < pending_count && scheduled < batch_cap; ++i) {
+    for (size_t i = 0; i < pending_count; ++i) {
         if (delivery_tracker_has_message(&conn->delivery_tracker, pending_msgs[i].message_id, "direct")) {
             if (pending_msgs[i].message_id > conn->delivery_cursor_message_id) {
                 conn->delivery_cursor_message_id = pending_msgs[i].message_id;
@@ -50,13 +49,6 @@ static size_t schedule_direct(Connection *conn, int64_t user_id, Database *db, s
                                 (conn->output.length - conn->output_offset) : 0;
         if (current_queued >= CHAT_DELIVERY_OUTPUT_HIGH_WATER_BYTES) {
             break;
-        }
-
-        if (conn->output_offset != 0) {
-            if (buffer_consume(&conn->output, conn->output_offset) != BUFFER_OK) {
-                break;
-            }
-            conn->output_offset = 0;
         }
 
         ByteBuffer frame_buf = {0};
@@ -78,6 +70,14 @@ static size_t schedule_direct(Connection *conn, int64_t user_id, Database *db, s
             break;
         }
 
+        if (conn->output_offset > 0) {
+            if (buffer_consume(&conn->output, conn->output_offset) != BUFFER_OK) {
+                buffer_destroy(&frame_buf);
+                break;
+            }
+            conn->output_offset = 0;
+        }
+
         bool output_was_empty = (conn->output.length == conn->output_offset);
         if (buffer_append(&conn->output, frame_buf.data, frame_buf.length) != BUFFER_OK) {
             buffer_destroy(&frame_buf);
@@ -85,10 +85,10 @@ static size_t schedule_direct(Connection *conn, int64_t user_id, Database *db, s
         }
         buffer_destroy(&frame_buf);
 
-        delivery_tracker_add(&conn->delivery_tracker, pending_msgs[i].message_id, "direct", 1);
         if (pending_msgs[i].message_id > conn->delivery_cursor_message_id) {
             conn->delivery_cursor_message_id = pending_msgs[i].message_id;
         }
+        delivery_tracker_add(&conn->delivery_tracker, pending_msgs[i].message_id, "direct", 1);
 
         if (output_was_empty && conn->output_last_progress_ms == 0) {
             monotonic_milliseconds(&conn->output_last_progress_ms);
@@ -108,14 +108,13 @@ static size_t schedule_group(Connection *conn, int64_t user_id, Database *db, si
     GroupMessageRecord pending_msgs[CHAT_DELIVERY_INFLIGHT_MAX_SLOTS];
     size_t pending_count = 0;
     MessageRepoResult mres = message_repo_list_pending_group_after(
-        db, user_id, conn->delivery_cursor_group_message_id,
-        CHAT_DELIVERY_INFLIGHT_MAX_SLOTS, pending_msgs, &pending_count);
+        db, user_id, conn->delivery_cursor_group_message_id, batch_cap, pending_msgs, &pending_count);
     if (mres != MESSAGE_REPO_OK || pending_count == 0) {
         return 0;
     }
 
     size_t scheduled = 0;
-    for (size_t i = 0; i < pending_count && scheduled < batch_cap; ++i) {
+    for (size_t i = 0; i < pending_count; ++i) {
         if (delivery_tracker_has_message(&conn->delivery_tracker, pending_msgs[i].message_id, "group")) {
             if (pending_msgs[i].message_id > conn->delivery_cursor_group_message_id) {
                 conn->delivery_cursor_group_message_id = pending_msgs[i].message_id;
@@ -131,13 +130,6 @@ static size_t schedule_group(Connection *conn, int64_t user_id, Database *db, si
                                 (conn->output.length - conn->output_offset) : 0;
         if (current_queued >= CHAT_DELIVERY_OUTPUT_HIGH_WATER_BYTES) {
             break;
-        }
-
-        if (conn->output_offset != 0) {
-            if (buffer_consume(&conn->output, conn->output_offset) != BUFFER_OK) {
-                break;
-            }
-            conn->output_offset = 0;
         }
 
         ByteBuffer frame_buf = {0};
@@ -160,6 +152,14 @@ static size_t schedule_group(Connection *conn, int64_t user_id, Database *db, si
             break;
         }
 
+        if (conn->output_offset > 0) {
+            if (buffer_consume(&conn->output, conn->output_offset) != BUFFER_OK) {
+                buffer_destroy(&frame_buf);
+                break;
+            }
+            conn->output_offset = 0;
+        }
+
         bool output_was_empty = (conn->output.length == conn->output_offset);
         if (buffer_append(&conn->output, frame_buf.data, frame_buf.length) != BUFFER_OK) {
             buffer_destroy(&frame_buf);
@@ -167,10 +167,10 @@ static size_t schedule_group(Connection *conn, int64_t user_id, Database *db, si
         }
         buffer_destroy(&frame_buf);
 
-        delivery_tracker_add(&conn->delivery_tracker, pending_msgs[i].message_id, "group", 1);
         if (pending_msgs[i].message_id > conn->delivery_cursor_group_message_id) {
             conn->delivery_cursor_group_message_id = pending_msgs[i].message_id;
         }
+        delivery_tracker_add(&conn->delivery_tracker, pending_msgs[i].message_id, "group", 1);
 
         if (output_was_empty && conn->output_last_progress_ms == 0) {
             monotonic_milliseconds(&conn->output_last_progress_ms);
@@ -282,25 +282,22 @@ size_t delivery_scheduler_retry_user(Connection *conn, int64_t user_id, Database
             break;
         }
 
-        if (conn->output_offset != 0) {
-            if (buffer_consume(&conn->output, conn->output_offset) != BUFFER_OK) {
-                break;
-            }
-            conn->output_offset = 0;
-        }
-
         /* Tra cứu tin nhắn từ CSDL */
         if (strncmp(expired_slots[i].scope, "direct", 6) == 0) {
             DirectMessageRecord msg = {0};
             MessageRepoResult mres = message_repo_find_by_id(db, expired_slots[i].message_id, &msg);
-            if (mres != MESSAGE_REPO_OK) {
-                /* Tin không tồn tại hoặc lỗi CSDL: giải phóng slot để không kẹt */
+            if (mres == MESSAGE_REPO_ERR_NOT_FOUND) {
+                /* Tin không tồn tại: giải phóng slot để không kẹt */
                 delivery_tracker_on_ack(&conn->delivery_tracker, expired_slots[i].message_id, expired_slots[i].scope);
                 continue;
             }
+            if (mres != MESSAGE_REPO_OK) {
+                /* Lỗi CSDL tạm thời (ví dụ SQLITE_BUSY): thử lại ở tick sau */
+                continue;
+            }
 
-            /* Nếu tin nhắn đã được ghi nhận delivered_at trong CSDL (đã ACK trước đó) */
-            if (msg.delivered_at > 0) {
+            /* Nếu tin nhắn đã được ghi nhận delivered trong CSDL (đã ACK trước đó) */
+            if (msg.is_delivered) {
                 delivery_tracker_on_ack(&conn->delivery_tracker, expired_slots[i].message_id, expired_slots[i].scope);
                 continue;
             }
@@ -325,6 +322,14 @@ size_t delivery_scheduler_retry_user(Connection *conn, int64_t user_id, Database
                 break;
             }
 
+            if (conn->output_offset > 0) {
+                if (buffer_consume(&conn->output, conn->output_offset) != BUFFER_OK) {
+                    buffer_destroy(&frame_buf);
+                    break;
+                }
+                conn->output_offset = 0;
+            }
+
             bool output_was_empty = (conn->output.length == conn->output_offset);
             if (buffer_append(&conn->output, frame_buf.data, frame_buf.length) != BUFFER_OK) {
                 buffer_destroy(&frame_buf);
@@ -344,25 +349,41 @@ size_t delivery_scheduler_retry_user(Connection *conn, int64_t user_id, Database
         } else if (strncmp(expired_slots[i].scope, "group", 5) == 0) {
             GroupMessageRecord msg = {0};
             MessageRepoResult mres = message_repo_find_group_by_id(db, expired_slots[i].message_id, &msg);
-            if (mres != MESSAGE_REPO_OK) {
+            if (mres == MESSAGE_REPO_ERR_NOT_FOUND) {
                 delivery_tracker_on_ack(&conn->delivery_tracker, expired_slots[i].message_id, expired_slots[i].scope);
+                continue;
+            }
+            if (mres != MESSAGE_REPO_OK) {
                 continue;
             }
 
             /* Kiểm tra recipient đã ACK tin nhóm này chưa */
             const char *sql = "SELECT delivered_at FROM group_message_recipients WHERE message_id = ? AND recipient_id = ?;";
             sqlite3_stmt *stmt = NULL;
-            bool delivered = true;
+            bool delivered = false;
+            bool row_found = false;
+            bool query_ok = false;
             if (sqlite3_prepare_v2(db->handle, sql, -1, &stmt, NULL) == SQLITE_OK) {
                 sqlite3_bind_int64(stmt, 1, expired_slots[i].message_id);
                 sqlite3_bind_int64(stmt, 2, user_id);
-                if (sqlite3_step(stmt) == SQLITE_ROW) {
+                int step_rc = sqlite3_step(stmt);
+                if (step_rc == SQLITE_ROW) {
+                    row_found = true;
+                    query_ok = true;
                     delivered = (sqlite3_column_type(stmt, 0) != SQLITE_NULL);
+                } else if (step_rc == SQLITE_DONE) {
+                    row_found = false;
+                    query_ok = true;
                 }
                 sqlite3_finalize(stmt);
             }
 
-            if (delivered) {
+            if (!query_ok) {
+                /* Lỗi CSDL tạm thời: hoãn sang tick sau, tuyệt đối không giải phóng slot giả */
+                continue;
+            }
+
+            if (!row_found || delivered) {
                 delivery_tracker_on_ack(&conn->delivery_tracker, expired_slots[i].message_id, expired_slots[i].scope);
                 continue;
             }
@@ -386,6 +407,14 @@ size_t delivery_scheduler_retry_user(Connection *conn, int64_t user_id, Database
             if (pres != PROTOCOL_OK) {
                 buffer_destroy(&frame_buf);
                 break;
+            }
+
+            if (conn->output_offset > 0) {
+                if (buffer_consume(&conn->output, conn->output_offset) != BUFFER_OK) {
+                    buffer_destroy(&frame_buf);
+                    break;
+                }
+                conn->output_offset = 0;
             }
 
             bool output_was_empty = (conn->output.length == conn->output_offset);
