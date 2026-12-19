@@ -39,7 +39,9 @@ typedef enum {
     PROTOCOL_ERROR_FORBIDDEN,
     PROTOCOL_ERROR_IDEMPOTENCY_CONFLICT,
     PROTOCOL_ERROR_GROUP_CLOSED,
-    PROTOCOL_ERROR_LIMIT_EXCEEDED
+    PROTOCOL_ERROR_LIMIT_EXCEEDED,
+    PROTOCOL_ERROR_RATE_LIMITED,
+    PROTOCOL_ERROR_TEMPORARY_UNAVAILABLE
 } ProtocolErrorCode;
 
 /* type/request_id/data trỏ vào document; chỉ dùng trước protocol_request_destroy(). */
@@ -365,7 +367,15 @@ ProtocolResult protocol_encode_group_message_event(int64_t message_id,
 /* Lỗi có request ID trả response; lỗi không tin được envelope trả event protocol.error. */
 ProtocolResult protocol_encode_error_response(const ProtocolRequest *request,
                                                ProtocolErrorCode code, ByteBuffer *output);
+ProtocolResult protocol_encode_rate_limited_response(const ProtocolRequest *request,
+                                                     int64_t retry_after_ms,
+                                                     ByteBuffer *output);
 ProtocolResult protocol_encode_protocol_error(ProtocolErrorCode code, ByteBuffer *output);
+ProtocolResult protocol_encode_server_shutdown_event(const char *reason,
+                                                     int64_t reconnect_after_ms,
+                                                     ByteBuffer *output);
+/* Kiểm tra chuỗi UTF-8 hợp lệ dùng chung cho protocol và repositories. */
+bool protocol_is_valid_utf8(const unsigned char *bytes, size_t length);
 /* Handshake đầu kết nối: server encode event, client kiểm tra version/giới hạn trước request. */
 ProtocolResult protocol_encode_ready_event(int64_t server_time_ms, ByteBuffer *output);
 ProtocolResult protocol_validate_ready_event(const unsigned char *body, size_t length);

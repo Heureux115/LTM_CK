@@ -3,6 +3,7 @@
 #include "server/logging/logger.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,11 +20,60 @@ static void ensure_parent_dir_exists(const char *filepath)
     char tmp[512];
     strncpy(tmp, filepath, sizeof(tmp) - 1);
     tmp[sizeof(tmp) - 1] = '\0';
-    char *slash = strrchr(tmp, '/');
-    if (slash != NULL && slash != tmp) {
-        *slash = '\0';
-        mkdir(tmp, 0755);
+    char *last_slash = strrchr(tmp, '/');
+    if (last_slash == NULL || last_slash == tmp) {
+        return;
     }
+    *last_slash = '\0';
+    for (char *p = tmp + 1; *p != '\0'; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0700);
+            *p = '/';
+        }
+    }
+    (void)mkdir(tmp, 0700);
+}
+
+static FILE *open_log_stream(const char *filepath, bool truncate_existing)
+{
+    int flags = O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC;
+    if (truncate_existing) {
+        flags |= O_TRUNC;
+    }
+    int fd = open(filepath, flags, 0600);
+    if (fd < 0) {
+        return NULL;
+    }
+    (void)fchmod(fd, 0600);
+    FILE *fp = fdopen(fd, "a");
+    if (fp == NULL) {
+        close(fd);
+        return NULL;
+    }
+    return fp;
+}
+
+static void sanitize_log_field(const char *src, const char *fallback, char *dst, size_t dst_size)
+{
+    if (dst == NULL || dst_size == 0) {
+        return;
+    }
+    const char *input = (src != NULL && src[0] != '\0') ? src : fallback;
+    if (input == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    for (; input[i] != '\0' && i + 1 < dst_size; ++i) {
+        unsigned char c = (unsigned char)input[i];
+        if (c < 0x20u || c == 0x7fu || c == ' ' || c == '=') {
+            dst[i] = '_';
+        } else {
+            dst[i] = (char)c;
+        }
+    }
+    dst[i] = '\0';
 }
 
 static size_t get_file_size(const char *filepath)
@@ -53,7 +103,7 @@ bool logger_init(Logger *logger, const char *filepath, size_t max_bytes, size_t 
 
     ensure_parent_dir_exists(logger->filepath);
 
-    logger->fp = fopen(logger->filepath, "a");
+    logger->fp = open_log_stream(logger->filepath, false);
     if (logger->fp == NULL) {
         logger->use_stderr_fallback = true;
         return false;
@@ -81,6 +131,13 @@ bool logger_rotate(Logger *logger)
 {
     if (logger == NULL || logger->filepath[0] == '\0') {
         return false;
+    }
+
+    if (logger->max_backup_files == 0) {
+        logger->max_backup_files = CHAT_LOG_MAX_BACKUP_FILES;
+    }
+    if (logger->max_bytes == 0) {
+        logger->max_bytes = CHAT_LOG_MAX_BYTES;
     }
 
     if (logger->fp != NULL) {
@@ -112,8 +169,8 @@ bool logger_rotate(Logger *logger)
         }
     }
 
-    /* Mở lại file log chính ở trạng thái mới */
-    logger->fp = fopen(logger->filepath, "w+");
+    /* Mở lại file log chính ở trạng thái mới (O_APPEND | O_TRUNC | O_CLOEXEC, 0600) */
+    logger->fp = open_log_stream(logger->filepath, true);
     if (logger->fp == NULL) {
         logger->use_stderr_fallback = true;
         logger->current_size = 0;
@@ -149,21 +206,6 @@ void logger_log(Logger *logger,
                 const char *target_id,
                 const char *error_code)
 {
-    /* Fallback an toàn nếu logger NULL */
-    FILE *out = stderr;
-    bool writing_to_file = false;
-
-    if (logger != NULL && !logger->use_stderr_fallback && logger->fp != NULL) {
-        /* Kiểm tra xoay file khi dung lượng vượt ngưỡng max_bytes */
-        if (logger->current_size >= logger->max_bytes) {
-            logger_rotate(logger);
-        }
-        if (logger->fp != NULL) {
-            out = logger->fp;
-            writing_to_file = true;
-        }
-    }
-
     /* Tính toán thời gian ISO-8601 */
     time_t sec;
     int msec = 0;
@@ -188,50 +230,73 @@ void logger_log(Logger *logger,
              tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
              tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, msec);
 
-    /* Chuẩn bị các trường metadata theo Allowlist */
+    /* Chuẩn bị và lọc an toàn các trường metadata theo Allowlist (chống log forging) */
     char actor_buf[32] = "none";
     if (actor_user_id != NULL) {
         snprintf(actor_buf, sizeof(actor_buf), "%lld", (long long)*actor_user_id);
     }
 
-    const char *conn_str = (connection_id != NULL && connection_id[0] != '\0') ? connection_id : "none";
-    const char *act_str = (action != NULL && action[0] != '\0') ? action : "unknown";
-    const char *out_str = (outcome != NULL && outcome[0] != '\0') ? outcome : "SUCCESS";
-    const char *tgt_type = (target_type != NULL && target_type[0] != '\0') ? target_type : "none";
-    const char *tgt_id = (target_id != NULL && target_id[0] != '\0') ? target_id : "none";
-    const char *err_code = (error_code != NULL && error_code[0] != '\0') ? error_code : "none";
+    char conn_buf[64];
+    char act_buf[96];
+    char out_buf[64];
+    char tgt_type_buf[64];
+    char tgt_id_buf[128];
+    char err_code_buf[96];
 
-    int written = fprintf(out,
-                          "[%s] level=%s action=%s outcome=%s actor_user_id=%s conn_id=%s target_type=%s target_id=%s error_code=%s\n",
-                          time_str,
-                          level_to_string(level),
-                          act_str,
-                          out_str,
-                          actor_buf,
-                          conn_str,
-                          tgt_type,
-                          tgt_id,
-                          err_code);
+    sanitize_log_field(connection_id, "none", conn_buf, sizeof(conn_buf));
+    sanitize_log_field(action, "unknown", act_buf, sizeof(act_buf));
+    sanitize_log_field(outcome, "SUCCESS", out_buf, sizeof(out_buf));
+    sanitize_log_field(target_type, "none", tgt_type_buf, sizeof(tgt_type_buf));
+    sanitize_log_field(target_id, "none", tgt_id_buf, sizeof(tgt_id_buf));
+    sanitize_log_field(error_code, "none", err_code_buf, sizeof(err_code_buf));
 
-    if (written > 0) {
-        fflush(out);
+    char line_buf[1024];
+    int formatted = snprintf(line_buf, sizeof(line_buf),
+                             "[%s] level=%s action=%s outcome=%s actor_user_id=%s conn_id=%s target_type=%s target_id=%s error_code=%s\n",
+                             time_str,
+                             level_to_string(level),
+                             act_buf,
+                             out_buf,
+                             actor_buf,
+                             conn_buf,
+                             tgt_type_buf,
+                             tgt_id_buf,
+                             err_code_buf);
+    if (formatted <= 0) {
+        return;
+    }
+    size_t line_len = (size_t)formatted;
+    if (line_len >= sizeof(line_buf)) {
+        line_len = sizeof(line_buf) - 1;
+        line_buf[line_len - 1] = '\n';
+        line_buf[line_len] = '\0';
+    }
+
+    /* Fallback an toàn nếu logger NULL */
+    FILE *out = stderr;
+    bool writing_to_file = false;
+
+    if (logger != NULL && !logger->use_stderr_fallback && logger->fp != NULL) {
+        /* Kiểm tra xoay file trước khi ghi nếu bản ghi mới làm vượt ngưỡng max_bytes */
+        if (logger->current_size >= logger->max_bytes ||
+            (logger->current_size > 0 && logger->current_size + line_len > logger->max_bytes)) {
+            logger_rotate(logger);
+        }
+        if (logger->fp != NULL) {
+            out = logger->fp;
+            writing_to_file = true;
+        }
+    }
+
+    size_t written = fwrite(line_buf, 1, line_len, out);
+    if (written == line_len && fflush(out) == 0) {
         if (writing_to_file && logger != NULL) {
-            logger->current_size += (size_t)written;
+            logger->current_size += written;
         }
     } else if (writing_to_file && logger != NULL) {
         /* I/O error trên file: fallback an toàn ra stderr, không abort và không gọi lại DB */
         logger->use_stderr_fallback = true;
-        fprintf(stderr,
-                "[%s] level=%s action=%s outcome=%s actor_user_id=%s conn_id=%s target_type=%s target_id=%s error_code=%s (file write error fallback)\n",
-                time_str,
-                level_to_string(level),
-                act_str,
-                out_str,
-                actor_buf,
-                conn_str,
-                tgt_type,
-                tgt_id,
-                err_code);
+        fprintf(stderr, "%.*s", (int)line_len, line_buf);
     }
 }
 
@@ -263,15 +328,24 @@ Logger *logger_global_get(void)
 
 void log_info(const char *action, const char *outcome, const int64_t *actor, const char *conn_id, const char *target_type, const char *target_id)
 {
-    logger_log(logger_global_get(), LOG_LEVEL_INFO, 0, actor, conn_id, action, outcome, target_type, target_id, NULL);
+    Logger *lg = logger_global_get();
+    if (lg != NULL) {
+        logger_log(lg, LOG_LEVEL_INFO, 0, actor, conn_id, action, outcome, target_type, target_id, NULL);
+    }
 }
 
 void log_warn(const char *action, const char *outcome, const int64_t *actor, const char *conn_id, const char *target_type, const char *target_id, const char *error_code)
 {
-    logger_log(logger_global_get(), LOG_LEVEL_WARN, 0, actor, conn_id, action, outcome, target_type, target_id, error_code);
+    Logger *lg = logger_global_get();
+    if (lg != NULL) {
+        logger_log(lg, LOG_LEVEL_WARN, 0, actor, conn_id, action, outcome, target_type, target_id, error_code);
+    }
 }
 
 void log_error(const char *action, const char *outcome, const int64_t *actor, const char *conn_id, const char *target_type, const char *target_id, const char *error_code)
 {
-    logger_log(logger_global_get(), LOG_LEVEL_ERROR, 0, actor, conn_id, action, outcome, target_type, target_id, error_code);
+    Logger *lg = logger_global_get();
+    if (lg != NULL) {
+        logger_log(lg, LOG_LEVEL_ERROR, 0, actor, conn_id, action, outcome, target_type, target_id, error_code);
+    }
 }

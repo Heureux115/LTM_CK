@@ -13,9 +13,13 @@
 #define CHAT_MAX_FRAME_BODY_BYTES 65536u
 /* Sức chứa dự kiến cho tối đa hai frame lớn nhất của một connection. */
 #define CHAT_INPUT_BUFFER_CAPACITY (2u * (CHAT_FRAME_HEADER_BYTES + CHAT_MAX_FRAME_BODY_BYTES))
-/* Queue response thử nghiệm có cap; output queue nghiệp vụ sẽ thay thế sau. */
-#define CHAT_OUTPUT_BUFFER_CAPACITY CHAT_INPUT_BUFFER_CAPACITY
+/* Hàng đợi output nghiệp vụ có trần cứng 1 MiB; dừng replay ở high-water 256 KiB. */
+#define CHAT_OUTPUT_BUFFER_CAPACITY (1024u * 1024u)
 #define CHAT_FRAMES_PER_CONNECTION_TURN 16u
+/* Client gửi frame dở quá 10 giây (tính từ byte đầu frame dở) sẽ bị đóng để chống slowloris. */
+#define CHAT_PARTIAL_FRAME_TIMEOUT_MS 10000
+/* Kết nối chưa đăng nhập quá 60 giây kể từ lúc accept sẽ bị đóng giải phóng slot. */
+#define CHAT_UNAUTHENTICATED_TIMEOUT_MS 60000
 /* Client không đọc: đóng nếu output không gửi tiến thêm byte nào trong 15 giây. */
 #define CHAT_OUTPUT_NO_PROGRESS_TIMEOUT_MS 15000
 /* Đóng chủ động hoặc lỗi protocol: tối đa 2 giây xả response rồi đóng. */
@@ -66,8 +70,20 @@
 #define CHAT_GROUP_NAME_MIN_BYTES 1u
 #define CHAT_GROUP_NAME_MAX_BYTES 128u
 #define CHAT_GROUP_MAX_MEMBERS 50u
-#define CHAT_GROUP_LIST_DEFAULT_LIMIT 20u
-#define CHAT_GROUP_LIST_MAX_LIMIT 50u
+#define CHAT_GROUP_LIST_DEFAULT_LIMIT 32u
+#define CHAT_GROUP_LIST_MAX_LIMIT 32u
+
+/* Cấu hình Rate Limiting bảo vệ Event Loop & Argon2id (docs/03-network-design.md) */
+#define CHAT_RATE_REQ_PER_SEC 20.0
+#define CHAT_RATE_REQ_BURST 40.0
+#define CHAT_RATE_ACK_PER_SEC 10.0
+#define CHAT_RATE_ACK_BURST 20.0
+#define CHAT_RATE_AUTH_PER_MIN 5.0
+#define CHAT_RATE_AUTH_BURST 5.0
+#define CHAT_RATE_GLOBAL_HASH_PER_SEC 2.0
+#define CHAT_RATE_GLOBAL_HASH_BURST 2.0
+#define CHAT_RATE_IP_TABLE_MAX 1024u
+#define CHAT_RATE_IP_EXPIRE_MS (5 * 60 * 1000)
 
 /* Cấu hình File Logger & Log Rotation (Milestone 8 - R17 / T53) */
 #define CHAT_DEFAULT_LOG_PATH "data/server.log"

@@ -24,6 +24,7 @@ typedef struct {
     sqlite3 *handle;
     char *path;
     int schema_version;
+    bool last_was_busy;
 } Database;
 
 /* Mở hoặc tạo mới database SQLite tại path, cấu hình PRAGMAs và chạy migrations. */
@@ -40,6 +41,13 @@ DbResult db_commit(Database *db);
 
 /* Rollback transaction */
 DbResult db_rollback(Database *db);
+
+/* Kiểm tra kết nối hiện có đang nằm trong một transaction mở hay không. */
+bool db_in_transaction(const Database *db);
+
+/* Ghi nhận mã lỗi SQLite và kiểm tra lỗi gần nhất có phải SQLITE_BUSY/LOCKED hay không. */
+void db_note_sqlite_rc(Database *db, int rc);
+bool db_was_busy(const Database *db);
 
 /* Kiểm tra integrity và foreign key; trả true nếu database hoàn toàn hợp lệ. */
 bool db_check_integrity(Database *db);

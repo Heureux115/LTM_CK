@@ -353,6 +353,9 @@ bin/test-system-load: tests/unit/test_system_load.c src/server/db/db.c src/serve
 bin/test-system-load-sanitize: tests/unit/test_system_load.c src/server/db/db.c src/server/db/db.h src/shared/protocol.c src/shared/protocol.h src/shared/buffer.c src/shared/buffer.h src/shared/frame.c src/shared/frame.h src/shared/limits.h bin/chat-server-sanitize | bin
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer tests/unit/test_system_load.c src/server/db/db.c src/shared/protocol.c src/shared/buffer.c src/shared/frame.c $(LDFLAGS) -lcjson -lsqlite3 $(LDLIBS) -o $@
 
+demo: all bin/test-demo-scenarios
+	./scripts/run_demo.sh
+
 bin:
 	mkdir -p "$@"
 

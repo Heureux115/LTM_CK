@@ -29,17 +29,17 @@ static bool ensure_parent_directory(const char *path)
     memcpy(dir, path, dir_len);
     dir[dir_len] = '\0';
 
-    /* Tạo các thư mục cha theo từng cấp */
+    /* Tạo các thư mục cha theo từng cấp (quyền 0700 chỉ chủ sở hữu đọc/ghi) */
     for (char *p = dir + 1; *p != '\0'; ++p) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+            if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
                 return false;
             }
             *p = '/';
         }
     }
-    if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
         return false;
     }
     return true;
@@ -350,10 +350,14 @@ DbResult db_open(const char *path, Database *db)
     }
     sqlite3_busy_timeout(handle, CHAT_DB_BUSY_TIMEOUT_MS);
 
-    /* Cấu hình WAL mode và synchronous nếu là file disk */
+    /* Cấu hình WAL mode, synchronous và phân quyền file 0600 nếu là file disk */
     if (strcmp(path, ":memory:") != 0) {
-        exec_sql(handle, "PRAGMA journal_mode = WAL;");
-        exec_sql(handle, "PRAGMA synchronous = FULL;");
+        (void)chmod(path, S_IRUSR | S_IWUSR);
+        if (exec_sql(handle, "PRAGMA journal_mode = WAL;") != DB_OK ||
+            exec_sql(handle, "PRAGMA synchronous = FULL;") != DB_OK) {
+            sqlite3_close(handle);
+            return DB_ERROR_PRAGMA;
+        }
     }
 
     /* Kiểm tra version schema */
@@ -432,7 +436,9 @@ void db_close(Database *db)
     if (db == NULL || db->handle == NULL) {
         return;
     }
-    sqlite3_close(db->handle);
+    if (sqlite3_close(db->handle) != SQLITE_OK) {
+        sqlite3_close_v2(db->handle);
+    }
     free(db->path);
     memset(db, 0, sizeof(*db));
 }
@@ -442,7 +448,12 @@ DbResult db_begin_immediate(Database *db)
     if (db == NULL || db->handle == NULL) {
         return DB_INVALID_ARGUMENT;
     }
-    return exec_sql(db->handle, "BEGIN IMMEDIATE;");
+    db->last_was_busy = false;
+    DbResult res = exec_sql(db->handle, "BEGIN IMMEDIATE;");
+    if (res == DB_BUSY) {
+        db->last_was_busy = true;
+    }
+    return res;
 }
 
 DbResult db_commit(Database *db)
@@ -450,7 +461,11 @@ DbResult db_commit(Database *db)
     if (db == NULL || db->handle == NULL) {
         return DB_INVALID_ARGUMENT;
     }
-    return exec_sql(db->handle, "COMMIT;");
+    DbResult res = exec_sql(db->handle, "COMMIT;");
+    if (res == DB_BUSY) {
+        db->last_was_busy = true;
+    }
+    return res;
 }
 
 DbResult db_rollback(Database *db)
@@ -458,7 +473,46 @@ DbResult db_rollback(Database *db)
     if (db == NULL || db->handle == NULL) {
         return DB_INVALID_ARGUMENT;
     }
+    if (sqlite3_get_autocommit(db->handle) != 0) {
+        return DB_OK;
+    }
     return exec_sql(db->handle, "ROLLBACK;");
+}
+
+bool db_in_transaction(const Database *db)
+{
+    if (db == NULL || db->handle == NULL) {
+        return false;
+    }
+    return sqlite3_get_autocommit(db->handle) == 0;
+}
+
+void db_note_sqlite_rc(Database *db, int rc)
+{
+    if (db == NULL) {
+        return;
+    }
+    int base_rc = rc & 0xff;
+    if (base_rc == SQLITE_BUSY || base_rc == SQLITE_LOCKED) {
+        db->last_was_busy = true;
+    }
+}
+
+bool db_was_busy(const Database *db)
+{
+    if (db == NULL) {
+        return false;
+    }
+    if (db->last_was_busy) {
+        return true;
+    }
+    if (db->handle != NULL) {
+        int base_rc = sqlite3_errcode(db->handle) & 0xff;
+        if (base_rc == SQLITE_BUSY || base_rc == SQLITE_LOCKED) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool db_check_integrity(Database *db)

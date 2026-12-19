@@ -60,6 +60,14 @@ static bool valid_utf8(const unsigned char *bytes, size_t length)
     return true;
 }
 
+bool protocol_is_valid_utf8(const unsigned char *bytes, size_t length)
+{
+    if (bytes == NULL && length > 0) {
+        return false;
+    }
+    return valid_utf8(bytes, length);
+}
+
 static ProtocolResult check_raw_json(const unsigned char *body, size_t length)
 {
     if ((length >= 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf) ||
@@ -106,11 +114,19 @@ static ProtocolResult check_tree(const cJSON *item, size_t *total_keys)
     if (cJSON_IsNumber(item) && !isfinite(item->valuedouble)) {
         return PROTOCOL_INVALID_JSON;
     }
+    if (cJSON_IsString(item) && item->valuestring != NULL) {
+        if (!valid_utf8((const unsigned char *)item->valuestring, strlen(item->valuestring))) {
+            return PROTOCOL_INVALID_JSON;
+        }
+    }
     if (cJSON_IsObject(item)) {
         size_t object_keys = 0;
         for (const cJSON *child = item->child; child != NULL; child = child->next) {
             if (++object_keys > 32 || ++*total_keys > 512 || child->string == NULL) {
                 return PROTOCOL_INVALID_REQUEST;
+            }
+            if (!valid_utf8((const unsigned char *)child->string, strlen(child->string))) {
+                return PROTOCOL_INVALID_JSON;
             }
             for (const cJSON *earlier = item->child; earlier != child;
                  earlier = earlier->next) {
@@ -354,9 +370,14 @@ ProtocolResult protocol_encode_register_response(const ProtocolRequest *request,
     }
     char id_str[32];
     snprintf(id_str, sizeof(id_str), "%lld", (long long)user_id);
-    if (cJSON_AddStringToObject(user, "user_id", id_str) == NULL ||
-        cJSON_AddStringToObject(user, "username", username) == NULL ||
-        !cJSON_AddItemToObject(data, "user", user)) {
+    bool complete = cJSON_AddStringToObject(user, "user_id", id_str) != NULL &&
+                    cJSON_AddStringToObject(user, "username", username) != NULL;
+    if (complete && cJSON_AddItemToObject(data, "user", user)) {
+        user = NULL;
+    } else {
+        complete = false;
+    }
+    if (!complete) {
         cJSON_Delete(user);
         cJSON_Delete(data);
         return PROTOCOL_ALLOCATION_ERROR;
@@ -387,11 +408,17 @@ ProtocolResult protocol_encode_login_response(const ProtocolRequest *request,
     }
     char id_str[32];
     snprintf(id_str, sizeof(id_str), "%lld", (long long)user_id);
-    if (cJSON_AddStringToObject(user, "user_id", id_str) == NULL ||
-        cJSON_AddStringToObject(user, "username", username) == NULL ||
-        !cJSON_AddItemToObject(data, "user", user) ||
-        cJSON_AddNumberToObject(data, "heartbeat_idle_ms", (double)heartbeat_idle_ms) == NULL ||
-        cJSON_AddNumberToObject(data, "heartbeat_timeout_ms", (double)heartbeat_timeout_ms) == NULL) {
+    bool complete = cJSON_AddStringToObject(user, "user_id", id_str) != NULL &&
+                    cJSON_AddStringToObject(user, "username", username) != NULL;
+    if (complete && cJSON_AddItemToObject(data, "user", user)) {
+        user = NULL;
+    } else {
+        complete = false;
+    }
+    complete = complete &&
+               cJSON_AddNumberToObject(data, "heartbeat_idle_ms", (double)heartbeat_idle_ms) != NULL &&
+               cJSON_AddNumberToObject(data, "heartbeat_timeout_ms", (double)heartbeat_timeout_ms) != NULL;
+    if (!complete) {
         cJSON_Delete(user);
         cJSON_Delete(data);
         return PROTOCOL_ALLOCATION_ERROR;
@@ -446,15 +473,27 @@ static cJSON *create_friend_request_json(int64_t friend_request_id,
     snprintf(s_id_str, sizeof(s_id_str), "%lld", (long long)sender_id);
     snprintf(r_id_str, sizeof(r_id_str), "%lld", (long long)recipient_id);
 
-    if (cJSON_AddStringToObject(sender, "user_id", s_id_str) == NULL ||
-        cJSON_AddStringToObject(sender, "username", sender_username) == NULL ||
-        cJSON_AddStringToObject(recipient, "user_id", r_id_str) == NULL ||
-        cJSON_AddStringToObject(recipient, "username", recipient_username) == NULL ||
-        cJSON_AddStringToObject(req, "friend_request_id", req_id_str) == NULL ||
-        !cJSON_AddItemToObject(req, "sender", sender) ||
-        !cJSON_AddItemToObject(req, "recipient", recipient) ||
-        cJSON_AddStringToObject(req, "status", status != NULL ? status : "pending") == NULL ||
-        cJSON_AddNumberToObject(req, "created_at", (double)created_at) == NULL) {
+    bool complete = cJSON_AddStringToObject(sender, "user_id", s_id_str) != NULL &&
+                    cJSON_AddStringToObject(sender, "username", sender_username) != NULL &&
+                    cJSON_AddStringToObject(recipient, "user_id", r_id_str) != NULL &&
+                    cJSON_AddStringToObject(recipient, "username", recipient_username) != NULL &&
+                    cJSON_AddStringToObject(req, "friend_request_id", req_id_str) != NULL;
+    if (complete && cJSON_AddItemToObject(req, "sender", sender)) {
+        sender = NULL;
+    } else {
+        complete = false;
+    }
+    if (complete && cJSON_AddItemToObject(req, "recipient", recipient)) {
+        recipient = NULL;
+    } else {
+        complete = false;
+    }
+    complete = complete &&
+               cJSON_AddStringToObject(req, "status", status != NULL ? status : "pending") != NULL &&
+               cJSON_AddNumberToObject(req, "created_at", (double)created_at) != NULL;
+    if (!complete) {
+        cJSON_Delete(sender);
+        cJSON_Delete(recipient);
         cJSON_Delete(req);
         return NULL;
     }
@@ -550,9 +589,20 @@ ProtocolResult protocol_encode_friend_request_list_response(const ProtocolReques
         return PROTOCOL_ALLOCATION_ERROR;
     }
 
-    if (!cJSON_AddItemToObject(data, "items", items) ||
-        !cJSON_AddItemToObject(data, "requests", requests_copy) ||
-        cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
+    bool items_ok = true;
+    if (cJSON_AddItemToObject(data, "items", items)) {
+        items = NULL;
+    } else {
+        items_ok = false;
+    }
+    if (items_ok && cJSON_AddItemToObject(data, "requests", requests_copy)) {
+        requests_copy = NULL;
+    } else {
+        items_ok = false;
+    }
+    if (!items_ok || cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
+        cJSON_Delete(items);
+        cJSON_Delete(requests_copy);
         cJSON_Delete(data);
         return PROTOCOL_ALLOCATION_ERROR;
     }
@@ -604,11 +654,20 @@ ProtocolResult protocol_encode_friend_request_received_event(int64_t friend_requ
         cJSON_Delete(root);
         return PROTOCOL_ALLOCATION_ERROR;
     }
-    if (!cJSON_AddItemToObject(data, "request", req) ||
-        cJSON_AddNumberToObject(root, "v", 1.0) == NULL ||
-        cJSON_AddStringToObject(root, "kind", "event") == NULL ||
-        cJSON_AddStringToObject(root, "type", "friend.request.received") == NULL ||
-        !cJSON_AddItemToObject(root, "data", data)) {
+    bool complete = false;
+    if (cJSON_AddItemToObject(data, "request", req)) {
+        req = NULL;
+        complete = cJSON_AddNumberToObject(root, "v", 1.0) != NULL &&
+                   cJSON_AddStringToObject(root, "kind", "event") != NULL &&
+                   cJSON_AddStringToObject(root, "type", "friend.request.received") != NULL;
+        if (complete && cJSON_AddItemToObject(root, "data", data)) {
+            data = NULL;
+        } else {
+            complete = false;
+        }
+    }
+    if (!complete) {
+        cJSON_Delete(req);
         cJSON_Delete(data);
         cJSON_Delete(root);
         return PROTOCOL_ALLOCATION_ERROR;
@@ -768,9 +827,20 @@ ProtocolResult protocol_encode_friend_list_response(const ProtocolRequest *reque
         return PROTOCOL_ALLOCATION_ERROR;
     }
 
-    if (!cJSON_AddItemToObject(data, "items", items) ||
-        !cJSON_AddItemToObject(data, "friends", friends_copy) ||
-        cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
+    bool items_ok = true;
+    if (cJSON_AddItemToObject(data, "items", items)) {
+        items = NULL;
+    } else {
+        items_ok = false;
+    }
+    if (items_ok && cJSON_AddItemToObject(data, "friends", friends_copy)) {
+        friends_copy = NULL;
+    } else {
+        items_ok = false;
+    }
+    if (!items_ok || cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
+        cJSON_Delete(items);
+        cJSON_Delete(friends_copy);
         cJSON_Delete(data);
         return PROTOCOL_ALLOCATION_ERROR;
     }
@@ -864,12 +934,23 @@ ProtocolResult protocol_encode_friend_changed_event(const char *action,
         cJSON_Delete(root);
         return PROTOCOL_ALLOCATION_ERROR;
     }
-    if (cJSON_AddStringToObject(data, "action", action) == NULL ||
-        !cJSON_AddItemToObject(data, "friend", friend_obj) ||
-        cJSON_AddNumberToObject(root, "v", 1.0) == NULL ||
-        cJSON_AddStringToObject(root, "kind", "event") == NULL ||
-        cJSON_AddStringToObject(root, "type", "friend.changed") == NULL ||
-        !cJSON_AddItemToObject(root, "data", data)) {
+    bool complete = cJSON_AddStringToObject(data, "action", action) != NULL;
+    if (complete && cJSON_AddItemToObject(data, "friend", friend_obj)) {
+        friend_obj = NULL;
+    } else {
+        complete = false;
+    }
+    complete = complete &&
+               cJSON_AddNumberToObject(root, "v", 1.0) != NULL &&
+               cJSON_AddStringToObject(root, "kind", "event") != NULL &&
+               cJSON_AddStringToObject(root, "type", "friend.changed") != NULL;
+    if (complete && cJSON_AddItemToObject(root, "data", data)) {
+        data = NULL;
+    } else {
+        complete = false;
+    }
+    if (!complete) {
+        cJSON_Delete(friend_obj);
         cJSON_Delete(data);
         cJSON_Delete(root);
         return PROTOCOL_ALLOCATION_ERROR;
@@ -1114,7 +1195,11 @@ ProtocolResult protocol_encode_delivery_ack_response(const ProtocolRequest *requ
             complete = false;
             break;
         }
-        cJSON_AddItemToArray(acked, item_obj);
+        if (!cJSON_AddItemToArray(acked, item_obj)) {
+            cJSON_Delete(item_obj);
+            complete = false;
+            break;
+        }
     }
 
     if (complete) {
@@ -1122,12 +1207,16 @@ ProtocolResult protocol_encode_delivery_ack_response(const ProtocolRequest *requ
                    cJSON_AddStringToObject(root, "kind", "response") != NULL &&
                    cJSON_AddStringToObject(root, "type", "delivery.ack") != NULL &&
                    cJSON_AddStringToObject(root, "request_id", request->request_id) != NULL &&
-                   cJSON_AddBoolToObject(root, "ok", true) != NULL &&
-                   cJSON_AddItemToObject(data, "acked", acked) &&
-                   cJSON_AddItemToObject(root, "data", data);
-        if (complete) {
-            data = NULL;
+                   cJSON_AddBoolToObject(root, "ok", true) != NULL;
+        if (complete && cJSON_AddItemToObject(data, "acked", acked)) {
             acked = NULL;
+        } else {
+            complete = false;
+        }
+        if (complete && cJSON_AddItemToObject(root, "data", data)) {
+            data = NULL;
+        } else {
+            complete = false;
         }
     }
 
@@ -1201,7 +1290,11 @@ ProtocolResult protocol_encode_direct_history_response(const ProtocolRequest *re
             complete = false;
             break;
         }
-        cJSON_AddItemToArray(items_arr, msg_obj);
+        if (!cJSON_AddItemToArray(items_arr, msg_obj)) {
+            cJSON_Delete(msg_obj);
+            complete = false;
+            break;
+        }
     }
 
     if (complete) {
@@ -1209,9 +1302,13 @@ ProtocolResult protocol_encode_direct_history_response(const ProtocolRequest *re
                    cJSON_AddStringToObject(root, "kind", "response") != NULL &&
                    cJSON_AddStringToObject(root, "type", "direct.history") != NULL &&
                    cJSON_AddStringToObject(root, "request_id", request->request_id) != NULL &&
-                   cJSON_AddBoolToObject(root, "ok", true) != NULL &&
-                   cJSON_AddItemToObject(data, "items", items_arr) &&
-                   cJSON_AddBoolToObject(data, "has_more", has_more) != NULL;
+                   cJSON_AddBoolToObject(root, "ok", true) != NULL;
+        if (complete && cJSON_AddItemToObject(data, "items", items_arr)) {
+            items_arr = NULL;
+        } else {
+            complete = false;
+        }
+        complete = complete && (cJSON_AddBoolToObject(data, "has_more", has_more) != NULL);
 
         if (has_more && item_count > 0 && next_after_id > 0) {
             char next_str[32];
@@ -1221,10 +1318,10 @@ ProtocolResult protocol_encode_direct_history_response(const ProtocolRequest *re
             complete = complete && (cJSON_AddNullToObject(data, "next_after_id") != NULL);
         }
 
-        complete = complete && cJSON_AddItemToObject(root, "data", data);
-        if (complete) {
+        if (complete && cJSON_AddItemToObject(root, "data", data)) {
             data = NULL;
-            items_arr = NULL;
+        } else {
+            complete = false;
         }
     }
 
@@ -1338,17 +1435,29 @@ static cJSON *create_group_invitation_json(const ProtocolGroupInvitation *invita
     snprintf(inviter_id_str, sizeof(inviter_id_str), "%lld", (long long)invitation->inviter_user_id);
     snprintf(invitee_id_str, sizeof(invitee_id_str), "%lld", (long long)invitation->invitee_user_id);
 
-    if (cJSON_AddStringToObject(inviter, "user_id", inviter_id_str) == NULL ||
-        cJSON_AddStringToObject(inviter, "username", invitation->inviter_username) == NULL ||
-        cJSON_AddStringToObject(invitee, "user_id", invitee_id_str) == NULL ||
-        cJSON_AddStringToObject(invitee, "username", invitation->invitee_username) == NULL ||
-        cJSON_AddStringToObject(obj, "invitation_id", inv_id_str) == NULL ||
-        cJSON_AddStringToObject(obj, "group_id", gid_str) == NULL ||
-        cJSON_AddStringToObject(obj, "group_name", invitation->group_name) == NULL ||
-        !cJSON_AddItemToObject(obj, "inviter", inviter) ||
-        !cJSON_AddItemToObject(obj, "invitee", invitee) ||
-        cJSON_AddStringToObject(obj, "status", invitation->status[0] != '\0' ? invitation->status : "pending") == NULL ||
-        cJSON_AddNumberToObject(obj, "created_at", (double)invitation->created_at) == NULL) {
+    bool complete = cJSON_AddStringToObject(inviter, "user_id", inviter_id_str) != NULL &&
+                    cJSON_AddStringToObject(inviter, "username", invitation->inviter_username) != NULL &&
+                    cJSON_AddStringToObject(invitee, "user_id", invitee_id_str) != NULL &&
+                    cJSON_AddStringToObject(invitee, "username", invitation->invitee_username) != NULL &&
+                    cJSON_AddStringToObject(obj, "invitation_id", inv_id_str) != NULL &&
+                    cJSON_AddStringToObject(obj, "group_id", gid_str) != NULL &&
+                    cJSON_AddStringToObject(obj, "group_name", invitation->group_name) != NULL;
+    if (complete && cJSON_AddItemToObject(obj, "inviter", inviter)) {
+        inviter = NULL;
+    } else {
+        complete = false;
+    }
+    if (complete && cJSON_AddItemToObject(obj, "invitee", invitee)) {
+        invitee = NULL;
+    } else {
+        complete = false;
+    }
+    complete = complete &&
+               cJSON_AddStringToObject(obj, "status", invitation->status[0] != '\0' ? invitation->status : "pending") != NULL &&
+               cJSON_AddNumberToObject(obj, "created_at", (double)invitation->created_at) != NULL;
+    if (!complete) {
+        cJSON_Delete(inviter);
+        cJSON_Delete(invitee);
         cJSON_Delete(obj);
         return NULL;
     }
@@ -1409,10 +1518,19 @@ ProtocolResult protocol_encode_group_list_response(const ProtocolRequest *reques
             cJSON_Delete(data);
             return PROTOCOL_ALLOCATION_ERROR;
         }
-        cJSON_AddItemToArray(items, item);
+        if (!cJSON_AddItemToArray(items, item)) {
+            cJSON_Delete(item);
+            cJSON_Delete(items);
+            cJSON_Delete(data);
+            return PROTOCOL_ALLOCATION_ERROR;
+        }
     }
-    if (!cJSON_AddItemToObject(data, "items", items) ||
-        cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
+    if (!cJSON_AddItemToObject(data, "items", items)) {
+        cJSON_Delete(items);
+        cJSON_Delete(data);
+        return PROTOCOL_ALLOCATION_ERROR;
+    }
+    if (cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
         cJSON_Delete(data);
         return PROTOCOL_ALLOCATION_ERROR;
     }
@@ -1460,10 +1578,19 @@ ProtocolResult protocol_encode_group_closed_list_response(const ProtocolRequest 
             cJSON_Delete(data);
             return PROTOCOL_ALLOCATION_ERROR;
         }
-        cJSON_AddItemToArray(items, item);
+        if (!cJSON_AddItemToArray(items, item)) {
+            cJSON_Delete(item);
+            cJSON_Delete(items);
+            cJSON_Delete(data);
+            return PROTOCOL_ALLOCATION_ERROR;
+        }
     }
-    if (!cJSON_AddItemToObject(data, "items", items) ||
-        cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
+    if (!cJSON_AddItemToObject(data, "items", items)) {
+        cJSON_Delete(items);
+        cJSON_Delete(data);
+        return PROTOCOL_ALLOCATION_ERROR;
+    }
+    if (cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
         cJSON_Delete(data);
         return PROTOCOL_ALLOCATION_ERROR;
     }
@@ -1511,10 +1638,19 @@ ProtocolResult protocol_encode_group_members_response(const ProtocolRequest *req
             cJSON_Delete(data);
             return PROTOCOL_ALLOCATION_ERROR;
         }
-        cJSON_AddItemToArray(items, item);
+        if (!cJSON_AddItemToArray(items, item)) {
+            cJSON_Delete(item);
+            cJSON_Delete(items);
+            cJSON_Delete(data);
+            return PROTOCOL_ALLOCATION_ERROR;
+        }
     }
-    if (!cJSON_AddItemToObject(data, "items", items) ||
-        cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
+    if (!cJSON_AddItemToObject(data, "items", items)) {
+        cJSON_Delete(items);
+        cJSON_Delete(data);
+        return PROTOCOL_ALLOCATION_ERROR;
+    }
+    if (cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
         cJSON_Delete(data);
         return PROTOCOL_ALLOCATION_ERROR;
     }
@@ -1588,10 +1724,19 @@ ProtocolResult protocol_encode_group_invite_list_response(const ProtocolRequest 
             cJSON_Delete(data);
             return PROTOCOL_ALLOCATION_ERROR;
         }
-        cJSON_AddItemToArray(items, item);
+        if (!cJSON_AddItemToArray(items, item)) {
+            cJSON_Delete(item);
+            cJSON_Delete(items);
+            cJSON_Delete(data);
+            return PROTOCOL_ALLOCATION_ERROR;
+        }
     }
-    if (!cJSON_AddItemToObject(data, "items", items) ||
-        cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
+    if (!cJSON_AddItemToObject(data, "items", items)) {
+        cJSON_Delete(items);
+        cJSON_Delete(data);
+        return PROTOCOL_ALLOCATION_ERROR;
+    }
+    if (cJSON_AddBoolToObject(data, "has_more", has_more) == NULL) {
         cJSON_Delete(data);
         return PROTOCOL_ALLOCATION_ERROR;
     }
@@ -1703,11 +1848,20 @@ ProtocolResult protocol_encode_group_invite_received_event(const ProtocolGroupIn
         cJSON_Delete(root);
         return PROTOCOL_ALLOCATION_ERROR;
     }
-    if (!cJSON_AddItemToObject(data, "invitation", inv_obj) ||
-        cJSON_AddNumberToObject(root, "v", 1.0) == NULL ||
-        cJSON_AddStringToObject(root, "kind", "event") == NULL ||
-        cJSON_AddStringToObject(root, "type", "group.invite.received") == NULL ||
-        !cJSON_AddItemToObject(root, "data", data)) {
+    bool complete = false;
+    if (cJSON_AddItemToObject(data, "invitation", inv_obj)) {
+        inv_obj = NULL;
+        complete = cJSON_AddNumberToObject(root, "v", 1.0) != NULL &&
+                   cJSON_AddStringToObject(root, "kind", "event") != NULL &&
+                   cJSON_AddStringToObject(root, "type", "group.invite.received") != NULL;
+        if (complete && cJSON_AddItemToObject(root, "data", data)) {
+            data = NULL;
+        } else {
+            complete = false;
+        }
+    }
+    if (!complete) {
+        cJSON_Delete(inv_obj);
         cJSON_Delete(data);
         cJSON_Delete(root);
         return PROTOCOL_ALLOCATION_ERROR;
@@ -1796,17 +1950,28 @@ ProtocolResult protocol_encode_group_member_changed_event(int64_t group_id,
     snprintf(uid_str, sizeof(uid_str), "%lld", (long long)user_id);
     snprintf(by_id_str, sizeof(by_id_str), "%lld", (long long)by_user_id);
 
-    if (cJSON_AddStringToObject(user_obj, "user_id", uid_str) == NULL ||
-        cJSON_AddStringToObject(user_obj, "username", username) == NULL ||
-        cJSON_AddStringToObject(data, "group_id", gid_str) == NULL ||
-        !cJSON_AddItemToObject(data, "user", user_obj) ||
-        cJSON_AddStringToObject(data, "action", action) == NULL ||
-        cJSON_AddStringToObject(data, "by_user_id", by_id_str) == NULL ||
-        cJSON_AddNumberToObject(data, "member_count", (double)member_count) == NULL ||
-        cJSON_AddNumberToObject(root, "v", 1.0) == NULL ||
-        cJSON_AddStringToObject(root, "kind", "event") == NULL ||
-        cJSON_AddStringToObject(root, "type", "group.member.changed") == NULL ||
-        !cJSON_AddItemToObject(root, "data", data)) {
+    bool complete = cJSON_AddStringToObject(user_obj, "user_id", uid_str) != NULL &&
+                    cJSON_AddStringToObject(user_obj, "username", username) != NULL &&
+                    cJSON_AddStringToObject(data, "group_id", gid_str) != NULL;
+    if (complete && cJSON_AddItemToObject(data, "user", user_obj)) {
+        user_obj = NULL;
+    } else {
+        complete = false;
+    }
+    complete = complete &&
+               cJSON_AddStringToObject(data, "action", action) != NULL &&
+               cJSON_AddStringToObject(data, "by_user_id", by_id_str) != NULL &&
+               cJSON_AddNumberToObject(data, "member_count", (double)member_count) != NULL &&
+               cJSON_AddNumberToObject(root, "v", 1.0) != NULL &&
+               cJSON_AddStringToObject(root, "kind", "event") != NULL &&
+               cJSON_AddStringToObject(root, "type", "group.member.changed") != NULL;
+    if (complete && cJSON_AddItemToObject(root, "data", data)) {
+        data = NULL;
+    } else {
+        complete = false;
+    }
+    if (!complete) {
+        cJSON_Delete(user_obj);
         cJSON_Delete(data);
         cJSON_Delete(root);
         return PROTOCOL_ALLOCATION_ERROR;
@@ -2100,6 +2265,10 @@ static const char *error_code_name(ProtocolErrorCode code)
         return "GROUP_CLOSED";
     case PROTOCOL_ERROR_LIMIT_EXCEEDED:
         return "LIMIT_EXCEEDED";
+    case PROTOCOL_ERROR_RATE_LIMITED:
+        return "RATE_LIMITED";
+    case PROTOCOL_ERROR_TEMPORARY_UNAVAILABLE:
+        return "TEMPORARY_UNAVAILABLE";
     }
     return NULL;
 }
@@ -2147,12 +2316,24 @@ static const char *error_message(ProtocolErrorCode code)
         return "Nhóm đã bị giải tán hoặc đóng.";
     case PROTOCOL_ERROR_LIMIT_EXCEEDED:
         return "Đã đạt giới hạn tối đa cho phép.";
+    case PROTOCOL_ERROR_RATE_LIMITED:
+        return "Vượt quá tốc độ gửi yêu cầu cho phép.";
+    case PROTOCOL_ERROR_TEMPORARY_UNAVAILABLE:
+        return "Hệ thống tạm thời bận, vui lòng thử lại sau.";
     }
     return NULL;
 }
 
-static ProtocolResult encode_error(ProtocolErrorCode code, const ProtocolRequest *request,
-                                   ByteBuffer *output)
+static bool error_is_retryable(ProtocolErrorCode code)
+{
+    return code == PROTOCOL_ERROR_RATE_LIMITED ||
+           code == PROTOCOL_ERROR_TEMPORARY_UNAVAILABLE;
+}
+
+static ProtocolResult encode_error_with_retry_after(ProtocolErrorCode code,
+                                                    const ProtocolRequest *request,
+                                                    int64_t retry_after_ms,
+                                                    ByteBuffer *output)
 {
     const char *name = error_code_name(code);
     const char *message = error_message(code);
@@ -2183,7 +2364,10 @@ static ProtocolResult encode_error(ProtocolErrorCode code, const ProtocolRequest
     complete = complete && cJSON_AddStringToObject(details, "code", name) != NULL &&
                cJSON_AddStringToObject(details, "message", message) != NULL;
     if (complete && request != NULL) {
-        complete = cJSON_AddBoolToObject(details, "retryable", false) != NULL;
+        complete = cJSON_AddBoolToObject(details, "retryable", error_is_retryable(code)) != NULL;
+        if (complete && code == PROTOCOL_ERROR_RATE_LIMITED && retry_after_ms > 0) {
+            complete = cJSON_AddNumberToObject(details, "retry_after_ms", (double)retry_after_ms) != NULL;
+        }
     }
     if (complete) {
         complete = cJSON_AddItemToObject(envelope, request == NULL ? "data" : "error",
@@ -2208,6 +2392,12 @@ static ProtocolResult encode_error(ProtocolErrorCode code, const ProtocolRequest
     return framed == FRAME_OK ? PROTOCOL_OK : PROTOCOL_OUTPUT_FULL;
 }
 
+static ProtocolResult encode_error(ProtocolErrorCode code, const ProtocolRequest *request,
+                                   ByteBuffer *output)
+{
+    return encode_error_with_retry_after(code, request, 0, output);
+}
+
 
 
 ProtocolResult protocol_encode_error_response(const ProtocolRequest *request,
@@ -2216,9 +2406,60 @@ ProtocolResult protocol_encode_error_response(const ProtocolRequest *request,
     return encode_error(code, request, output);
 }
 
+ProtocolResult protocol_encode_rate_limited_response(const ProtocolRequest *request,
+                                                     int64_t retry_after_ms,
+                                                     ByteBuffer *output)
+{
+    if (request == NULL) {
+        return PROTOCOL_INVALID_REQUEST;
+    }
+    int64_t wait_ms = retry_after_ms > 0 ? retry_after_ms : 1000;
+    return encode_error_with_retry_after(PROTOCOL_ERROR_RATE_LIMITED, request, wait_ms, output);
+}
+
 ProtocolResult protocol_encode_protocol_error(ProtocolErrorCode code, ByteBuffer *output)
 {
     return encode_error(code, NULL, output);
+}
+
+ProtocolResult protocol_encode_server_shutdown_event(const char *reason,
+                                                     int64_t reconnect_after_ms,
+                                                     ByteBuffer *output)
+{
+    if (output == NULL || output->data == NULL || reconnect_after_ms < 0) {
+        return PROTOCOL_INVALID_REQUEST;
+    }
+    const char *eff_reason = (reason != NULL && reason[0] != '\0') ? reason : "maintenance";
+    cJSON *event = cJSON_CreateObject();
+    cJSON *data = cJSON_CreateObject();
+    if (event == NULL || data == NULL) {
+        cJSON_Delete(event);
+        cJSON_Delete(data);
+        return PROTOCOL_ALLOCATION_ERROR;
+    }
+    bool complete = cJSON_AddNumberToObject(event, "v", 1) != NULL &&
+                    cJSON_AddStringToObject(event, "kind", "event") != NULL &&
+                    cJSON_AddStringToObject(event, "type", "server.shutdown") != NULL &&
+                    cJSON_AddStringToObject(data, "reason", eff_reason) != NULL &&
+                    cJSON_AddNumberToObject(data, "reconnect_after_ms", (double)reconnect_after_ms) != NULL;
+    if (complete && cJSON_AddItemToObject(event, "data", data)) {
+        data = NULL;
+    } else {
+        complete = false;
+    }
+    cJSON_Delete(data);
+    if (!complete) {
+        cJSON_Delete(event);
+        return PROTOCOL_ALLOCATION_ERROR;
+    }
+    char *json = cJSON_PrintUnformatted(event);
+    cJSON_Delete(event);
+    if (json == NULL) {
+        return PROTOCOL_ALLOCATION_ERROR;
+    }
+    FrameResult framed = frame_encode(output, json, strlen(json));
+    cJSON_free(json);
+    return framed == FRAME_OK ? PROTOCOL_OK : PROTOCOL_OUTPUT_FULL;
 }
 
 ProtocolResult protocol_encode_ready_event(int64_t server_time_ms, ByteBuffer *output)
