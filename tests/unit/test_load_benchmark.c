@@ -426,6 +426,12 @@ static void test_t59_concurrency_load_and_latency_p95(void)
         check(delivery_tracker_count(&clients[recip_idx].conn.delivery_tracker) == 0,
               "delivery tracker slot released after ACK");
 
+        check(connection_flush(&clients[sender_idx].conn), "sender receipt flush");
+        char *rcpt = read_raw_frame(clients[sender_idx].client_fd);
+        check(rcpt != NULL && strstr(rcpt, "\"delivery.receipt\"") != NULL,
+              "sender received realtime delivery.receipt");
+        free(rcpt);
+
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double latency_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
                             (double)(t1.tv_nsec - t0.tv_nsec) / 1000000.0;

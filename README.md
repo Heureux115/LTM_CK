@@ -99,6 +99,18 @@ Client tự động nhận `connection.ready`, phản hồi `heartbeat.pong`, si
 make web
 ```
 
+### 6. Chạy Desktop GUI (tùy chọn, GTK3 + WebKit2GTK + libnotify)
+```sh
+# Biên dịch riêng Desktop GUI (giữ `make all` không phụ thuộc thư viện đồ họa)
+make gui
+
+# Khởi chạy sau khi đã bật ./bin/chat-server
+./bin/chat-gui
+# Hoặc chỉ định host/port:
+./bin/chat-gui 127.0.0.1 5555
+```
+*Yêu cầu gói hệ thống khi build `make gui`: `webkit2gtk-4.1`, `gtk+-3.0`, `libnotify`.*
+
 ---
 
 ## Demo, kiểm thử & đo Coverage
@@ -239,7 +251,7 @@ make clean
 ## Cấu trúc thư mục
 
 ```text
-├── Makefile                 # all, server, client, web, test, test-sanitize, test-load, coverage, demo, clean
+├── Makefile                 # all, server, client, gui, web, test, test-sanitize, test-load, coverage, demo, clean
 ├── README.md                # Hướng dẫn biên dịch, chạy, kiểm thử và đối chiếu yêu cầu
 ├── scripts/
 │   ├── run_demo.sh          # Chạy 12 kịch bản demo D01–D12 (Standard + ASan/UBSan)
@@ -248,7 +260,8 @@ make clean
 ├── src/
 │   ├── shared/              # buffer, frame, protocol, limits
 │   ├── server/              # main, net, core (incl. rate_limit), db, repos, services, logging
-│   └── client/              # Interactive CLI client (main, transport)
+│   ├── client/              # Interactive CLI client (main, transport)
+│   └── client_gui/          # Desktop GUI client (GTK3 + WebKit2GTK + libnotify)
 ├── web/                     # Bonus Web GUI (HTML/CSS/JS + gateway.py stdlib)
 └── tests/
     └── unit/                # 40 test suites (38 unit/integration + demo + system_load)

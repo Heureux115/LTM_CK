@@ -1011,9 +1011,51 @@ ProtocolResult protocol_encode_presence_changed_event(int64_t user_id,
     return framed == FRAME_OK ? PROTOCOL_OK : PROTOCOL_OUTPUT_FULL;
 }
 
-
-
-
+ProtocolResult protocol_encode_delivery_receipt_event(const char *scope,
+                                                      int64_t message_id,
+                                                      int64_t recipient_user_id,
+                                                      int64_t delivered_at_ms,
+                                                      ByteBuffer *output)
+{
+    if (scope == NULL || message_id <= 0 || recipient_user_id <= 0 ||
+        output == NULL || output->data == NULL) {
+        return PROTOCOL_INVALID_REQUEST;
+    }
+    if (strcmp(scope, "direct") != 0 && strcmp(scope, "group") != 0) {
+        return PROTOCOL_INVALID_REQUEST;
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON *data = cJSON_CreateObject();
+    if (root == NULL || data == NULL) {
+        cJSON_Delete(root);
+        cJSON_Delete(data);
+        return PROTOCOL_ALLOCATION_ERROR;
+    }
+    char mid_str[32];
+    char recip_str[32];
+    snprintf(mid_str, sizeof(mid_str), "%lld", (long long)message_id);
+    snprintf(recip_str, sizeof(recip_str), "%lld", (long long)recipient_user_id);
+    if (cJSON_AddStringToObject(data, "scope", scope) == NULL ||
+        cJSON_AddStringToObject(data, "message_id", mid_str) == NULL ||
+        cJSON_AddStringToObject(data, "recipient_user_id", recip_str) == NULL ||
+        cJSON_AddNumberToObject(data, "delivered_at", (double)delivered_at_ms) == NULL ||
+        cJSON_AddNumberToObject(root, "v", 1.0) == NULL ||
+        cJSON_AddStringToObject(root, "kind", "event") == NULL ||
+        cJSON_AddStringToObject(root, "type", "delivery.receipt") == NULL ||
+        !cJSON_AddItemToObject(root, "data", data)) {
+        cJSON_Delete(data);
+        cJSON_Delete(root);
+        return PROTOCOL_ALLOCATION_ERROR;
+    }
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (json == NULL) {
+        return PROTOCOL_ALLOCATION_ERROR;
+    }
+    FrameResult framed = frame_encode(output, json, strlen(json));
+    cJSON_free(json);
+    return framed == FRAME_OK ? PROTOCOL_OK : PROTOCOL_OUTPUT_FULL;
+}
 
 ProtocolResult protocol_encode_direct_send_response(const ProtocolRequest *request,
                                                     const char *scope,

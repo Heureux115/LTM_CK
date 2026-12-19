@@ -364,6 +364,13 @@ ProtocolResult protocol_encode_group_message_event(int64_t message_id,
                                                    int64_t created_at,
                                                    ByteBuffer *output);
 
+/* Tạo server push event delivery.receipt gửi cho người gửi khi người nhận ACK tin nhắn */
+ProtocolResult protocol_encode_delivery_receipt_event(const char *scope,
+                                                      int64_t message_id,
+                                                      int64_t recipient_user_id,
+                                                      int64_t delivered_at_ms,
+                                                      ByteBuffer *output);
+
 /* Lỗi có request ID trả response; lỗi không tin được envelope trả event protocol.error. */
 ProtocolResult protocol_encode_error_response(const ProtocolRequest *request,
                                                ProtocolErrorCode code, ByteBuffer *output);

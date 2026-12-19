@@ -190,6 +190,7 @@ function handleServerPushEvent(type, data) {
       break;
 
     case 'group.invite.received':
+    case 'group.invite.resolved':
       loadPendingRequests();
       break;
 
@@ -420,6 +421,16 @@ async function loadGroups() {
     const res = await sendRequest('group.list', {});
     State.groups = res.items || res.groups || [];
     renderGroupsList(State.groups);
+    if (State.activeChat && State.activeChat.type === 'group') {
+      const updated = State.groups.find(g => String(g.group_id) === String(State.activeChat.id));
+      if (updated) {
+        State.activeChat.name = updated.name;
+        State.activeChat.member_count = updated.member_count;
+        renderActiveChatHeader();
+      } else {
+        closeChatMobile();
+      }
+    }
   } catch (err) {
     console.error('Không thể tải danh sách nhóm:', err);
   }
@@ -516,8 +527,8 @@ function renderRequestsList(requests) {
           <div class="item-preview">Lời mời kết bạn</div>
         </div>
         <div style="display: flex; gap: 4px;">
-          <button class="btn btn-primary btn-sm" onclick="acceptFriendRequest(${reqId})" title="Chấp nhận">✓</button>
-          <button class="btn btn-secondary btn-sm" onclick="rejectFriendRequest(${reqId})" title="Từ chối">✕</button>
+          <button class="btn btn-primary btn-sm" onclick="acceptFriendRequest('${escapeHtml(reqId)}')" title="Chấp nhận">✓</button>
+          <button class="btn btn-secondary btn-sm" onclick="rejectFriendRequest('${escapeHtml(reqId)}')" title="Từ chối">✕</button>
         </div>
       `;
     } else {
@@ -536,8 +547,8 @@ function renderRequestsList(requests) {
           <div class="item-preview">Mời vào nhóm bởi @${escapeHtml(inviterName)}</div>
         </div>
         <div style="display: flex; gap: 4px;">
-          <button class="btn btn-primary btn-sm" onclick="acceptGroupInvite(${inviteId})" title="Gia nhập">✓</button>
-          <button class="btn btn-secondary btn-sm" onclick="rejectGroupInvite(${inviteId})" title="Từ chối">✕</button>
+          <button class="btn btn-primary btn-sm" onclick="acceptGroupInvite('${escapeHtml(inviteId)}')" title="Gia nhập">✓</button>
+          <button class="btn btn-secondary btn-sm" onclick="rejectGroupInvite('${escapeHtml(inviteId)}')" title="Từ chối">✕</button>
         </div>
       `;
     }
@@ -547,9 +558,8 @@ function renderRequestsList(requests) {
 
 async function acceptFriendRequest(reqId) {
   try {
-    await sendRequest('friend.request.accept', { friend_request_id: reqId });
-    loadPendingRequests();
-    loadFriends();
+    await sendRequest('friend.request.accept', { friend_request_id: String(reqId) });
+    await Promise.all([loadPendingRequests(), loadFriends()]);
   } catch (err) {
     alert(err.message);
   }
@@ -557,8 +567,8 @@ async function acceptFriendRequest(reqId) {
 
 async function rejectFriendRequest(reqId) {
   try {
-    await sendRequest('friend.request.reject', { friend_request_id: reqId });
-    loadPendingRequests();
+    await sendRequest('friend.request.reject', { friend_request_id: String(reqId) });
+    await loadPendingRequests();
   } catch (err) {
     alert(err.message);
   }
@@ -566,9 +576,8 @@ async function rejectFriendRequest(reqId) {
 
 async function acceptGroupInvite(invId) {
   try {
-    await sendRequest('group.invite.accept', { invitation_id: invId });
-    loadPendingRequests();
-    loadGroups();
+    await sendRequest('group.invite.accept', { invitation_id: String(invId) });
+    await Promise.all([loadPendingRequests(), loadGroups()]);
   } catch (err) {
     alert(err.message);
   }
@@ -576,8 +585,8 @@ async function acceptGroupInvite(invId) {
 
 async function rejectGroupInvite(invId) {
   try {
-    await sendRequest('group.invite.reject', { invitation_id: invId });
-    loadPendingRequests();
+    await sendRequest('group.invite.reject', { invitation_id: String(invId) });
+    await loadPendingRequests();
   } catch (err) {
     alert(err.message);
   }
@@ -615,7 +624,7 @@ async function selectDirectChat(friend) {
   if (!State.messages.has(chatKey)) {
     State.messages.set(chatKey, []);
     try {
-      const res = await sendRequest('direct.history', { peer_user_id: friend.user_id, limit: 32 });
+      const res = await sendRequest('direct.history', { peer_user_id: String(friend.user_id), limit: 32 });
       const historyItems = res.items || res.messages || [];
       historyItems.forEach(m => {
         State.messages.get(chatKey).push({
@@ -638,9 +647,10 @@ async function selectDirectChat(friend) {
 
 async function selectGroupChat(group) {
   const g = group.group || group;
+  const gid = String(g.group_id || g.id);
   State.activeChat = {
     type: 'group',
-    id: g.group_id || g.id,
+    id: gid,
     name: g.name,
     member_count: g.member_count,
   };
@@ -649,7 +659,7 @@ async function selectGroupChat(group) {
   renderActiveChatHeader();
   document.getElementById('app-screen').classList.add('chat-open');
 
-  const chatKey = `group:${group.group_id}`;
+  const chatKey = `group:${gid}`;
   if (!State.messages.has(chatKey)) {
     State.messages.set(chatKey, []);
   }
@@ -797,7 +807,7 @@ async function handleSendMessage() {
       });
     } else {
       await sendRequest('group.send', {
-        group_id: chat.id,
+        group_id: String(chat.id),
         client_msg_id: clientMsgId,
         text: text,
       });
@@ -837,6 +847,10 @@ function onReceiveDirectMessage(data) {
 function onReceiveGroupMessage(data) {
   const chatKey = `group:${data.group_id}`;
 
+  if (!State.groups.some(g => String(g.group_id) === String(data.group_id))) {
+    loadGroups();
+  }
+
   if (!State.messages.has(chatKey)) {
     State.messages.set(chatKey, []);
   }
@@ -863,8 +877,9 @@ function onReceiveGroupMessage(data) {
 function onPresenceChanged(data) {
   const f = State.friends.find(x => String(x.user_id) === String(data.user_id));
   if (f) {
-    f.online = (data.status === 'online');
-    f.presence = data.status;
+    const isOnline = (typeof data.online === 'boolean') ? data.online : (data.status === 'online');
+    f.online = isOnline;
+    f.presence = isOnline ? 'online' : 'offline';
     renderFriendsList(State.friends);
 
     if (State.activeChat && State.activeChat.type === 'direct' && String(State.activeChat.id) === String(data.user_id)) {
@@ -891,9 +906,9 @@ function handleRemoveFriend(friendId) {
     isDestructive: true,
     onConfirm: async () => {
       try {
-        await sendRequest('friend.remove', { friend_user_id: friendId });
+        await sendRequest('friend.remove', { friend_user_id: String(friendId) });
         closeChatMobile();
-        loadFriends();
+        await loadFriends();
         showToast('Đã hủy quan hệ bạn bè thành công.', 'info');
       } catch (err) {
         showToast(err.message || 'Không thể hủy kết bạn', 'error');
@@ -910,9 +925,9 @@ function handleLeaveGroup(groupId) {
     isDestructive: true,
     onConfirm: async () => {
       try {
-        await sendRequest('group.leave', { group_id: groupId });
+        await sendRequest('group.leave', { group_id: String(groupId) });
         closeChatMobile();
-        loadGroups();
+        await loadGroups();
         showToast('Đã rời khỏi nhóm thành công.', 'info');
       } catch (err) {
         showToast(err.message || 'Không thể rời nhóm', 'error');
@@ -1046,7 +1061,7 @@ async function submitCreateGroup(event) {
   try {
     const res = await sendRequest('group.create', { name, visibility });
     closeModal('modal-create-group');
-    loadGroups();
+    await loadGroups();
     selectGroupChat(res.group || res);
   } catch (err) {
     alertBox.textContent = err.message || 'Không thể tạo nhóm';
@@ -1072,7 +1087,7 @@ async function submitInviteGroup(event) {
   alertBox.classList.add('hidden');
 
   try {
-    await sendRequest('group.invite.send', { group_id: activeInviteGroupId, username });
+    await sendRequest('group.invite.send', { group_id: String(activeInviteGroupId), username });
     showToast('Đã gửi lời mời vào nhóm thành công!', 'success');
     closeModal('modal-invite-group');
   } catch (err) {
@@ -1088,7 +1103,7 @@ async function openGroupMembersModal(groupId) {
   list.innerHTML = '<div style="padding: 16px; text-align: center; color: var(--text-muted);">Đang tải thành viên...</div>';
 
   try {
-    const res = await sendRequest('group.members', { group_id: groupId });
+    const res = await sendRequest('group.members', { group_id: String(groupId) });
     const members = res.items || res.members || [];
     list.innerHTML = '';
 

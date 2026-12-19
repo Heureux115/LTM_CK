@@ -1441,6 +1441,48 @@ RouterResult router_handle_frame_ex(const unsigned char *body, size_t length,
                             protocol_encode_delivery_ack_response(
                                 &request, out_acked, out_count, output),
                             false);
+
+                        /* Thông báo realtime delivery.receipt về người gửi nếu đang online */
+                        if (g_notification_dispatcher != NULL) {
+                            struct timespec rcpt_ts;
+                            int64_t rcpt_now_ms = 0;
+                            if (clock_gettime(CLOCK_REALTIME, &rcpt_ts) == 0) {
+                                rcpt_now_ms = (int64_t)rcpt_ts.tv_sec * 1000 + rcpt_ts.tv_nsec / 1000000;
+                            }
+                            for (size_t i = 0; i < out_count; ++i) {
+                                int64_t sender_id = 0;
+                                int64_t delivered_at = rcpt_now_ms;
+                                if (strcmp(out_acked[i].scope, "direct") == 0) {
+                                    DirectMessageRecord rec = {0};
+                                    if (message_repo_find_by_id(db, out_acked[i].message_id, &rec) == MESSAGE_REPO_OK) {
+                                        sender_id = rec.sender_id;
+                                        if (rec.delivered_at > 0) {
+                                            delivered_at = rec.delivered_at;
+                                        }
+                                    }
+                                } else if (strcmp(out_acked[i].scope, "group") == 0) {
+                                    GroupMessageRecord grec = {0};
+                                    if (message_repo_find_group_by_id(db, out_acked[i].message_id, &grec) == MESSAGE_REPO_OK) {
+                                        sender_id = grec.sender_id;
+                                    }
+                                }
+                                if (sender_id > 0 && sender_id != authenticated_user_id &&
+                                    (session_mgr == NULL || session_manager_is_user_online(session_mgr, sender_id))) {
+                                    ByteBuffer rcpt_buf = {0};
+                                    if (buffer_init(&rcpt_buf, 256) == BUFFER_OK) {
+                                        if (protocol_encode_delivery_receipt_event(
+                                                out_acked[i].scope,
+                                                out_acked[i].message_id,
+                                                authenticated_user_id,
+                                                delivered_at,
+                                                &rcpt_buf) == PROTOCOL_OK) {
+                                            g_notification_dispatcher(g_notification_user_data, sender_id, &rcpt_buf);
+                                        }
+                                        buffer_destroy(&rcpt_buf);
+                                    }
+                                }
+                            }
+                        }
                     } else if (mres == MESSAGE_SERVICE_NOT_FOUND) {
                         result = encoded_result(protocol_encode_error_response(
                             &request, PROTOCOL_ERROR_NOT_FOUND, output), false);

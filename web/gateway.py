@@ -13,12 +13,15 @@ import select
 import hashlib
 import base64
 import json
+from urllib.parse import urlparse
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 
 TCP_SERVER_HOST = "127.0.0.1"
 TCP_SERVER_PORT = 5555
 HTTP_PORT = 8080
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
+DESKTOP_UI_DIR = os.path.normpath(os.path.join(WEB_DIR, "..", "src", "client_gui", "ui"))
+WS_BRIDGE_PATH = os.path.join(WEB_DIR, "ws_bridge.js")
 
 MAGIC_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -185,7 +188,8 @@ class GatewayHandler(SimpleHTTPRequestHandler):
 
     def __init__(self, *args, **kwargs):
         self._is_ws_upgrade = False
-        super().__init__(*args, directory=WEB_DIR, **kwargs)
+        serve_dir = DESKTOP_UI_DIR if os.path.isdir(DESKTOP_UI_DIR) else WEB_DIR
+        super().__init__(*args, directory=serve_dir, **kwargs)
 
     def end_headers(self):
         if not getattr(self, "_is_ws_upgrade", False):
@@ -226,7 +230,19 @@ class GatewayHandler(SimpleHTTPRequestHandler):
             handle_bridge_connection(self.request)
             return
 
-        if self.path == "/" or self.path == "":
+        req_path = urlparse(self.path).path
+        # Phục vụ WebSocket bridge thay thế native WebKit2GTK bridge.js để Web GUI dùng chung 100% UI Desktop
+        if req_path == "/js/bridge.js" and os.path.isfile(WS_BRIDGE_PATH):
+            with open(WS_BRIDGE_PATH, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if req_path == "/" or req_path == "":
             self.path = "/index.html"
         return super().do_GET()
 

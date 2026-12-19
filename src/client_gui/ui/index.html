@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="dark" data-accent="indigo">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PulseChat — TCP Realtime Workspace</title>
+  <link rel="stylesheet" href="styles/tokens.css" />
+  <link rel="stylesheet" href="styles/components.css" />
+  <link rel="stylesheet" href="styles/layout.css" />
+</head>
+<body>
+  <div class="app-root" id="appRoot">
+    <!-- ==================================================================
+         SCREEN 1: TCP Connection & Authentication Stage
+         ================================================================== -->
+    <main class="screen auth-screen" id="authScreen">
+      <div class="auth-stage">
+        <section class="auth-telemetry-pane" aria-label="Cấu hình kết nối máy chủ TCP">
+          <div class="brand-lockup">
+            <div class="brand-mark" id="authBrandMark"></div>
+            <span class="brand-name">PulseChat</span>
+          </div>
+
+          <div class="auth-hero-copy">
+            <h1 class="auth-hero-title">Trò chuyện TCP tốc độ cao, chuẩn xác từng gói tin.</h1>
+            <p class="auth-hero-desc">
+              Kết nối trực tiếp qua giao thức khung nhị phân 4-byte big-endian (Protocol v1), tự động chống trùng tin nhắn và đồng bộ trạng thái bạn bè, nhóm thời gian thực.
+            </p>
+          </div>
+
+          <div class="tcp-config-box">
+            <div class="tcp-status-row">
+              <span class="conn-pill connecting" id="authConnPill">
+                <span class="conn-pill-dot"></span>
+                <span id="authConnLabel">Đang kết nối...</span>
+              </span>
+              <span class="badge badge-subtle tabular-nums" id="authRttBadge">RTT -- ms</span>
+            </div>
+
+            <div class="tcp-endpoint-grid">
+              <div class="field">
+                <label class="field-label" for="hostInput">Máy chủ (Host)</label>
+                <input class="input tabular-nums" id="hostInput" type="text" value="127.0.0.1" autocomplete="off" spellcheck="false" placeholder="127.0.0.1" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="portInput">Cổng (Port)</label>
+                <input class="input tabular-nums" id="portInput" type="number" min="1" max="65535" value="5555" />
+              </div>
+            </div>
+
+            <div class="tcp-status-row">
+              <p class="tcp-status-reason" id="authConnReason">Sẵn sàng thiết lập phiên TCP tới máy chủ.</p>
+              <button class="btn btn-secondary btn-sm" type="button" id="btnReconnectAuth"></button>
+            </div>
+          </div>
+
+          <div class="tcp-meta-strip">
+            <span>Framing: 4B Length + UTF-8 JSON</span>
+            <span class="tabular-nums">Giới hạn tin: 4.096 B</span>
+          </div>
+        </section>
+
+        <section class="auth-form-pane" aria-label="Đăng nhập hoặc đăng ký">
+          <div class="auth-top-bar">
+            <div class="segmented-tabs" role="tablist">
+              <button class="segmented-tab active" type="button" role="tab" aria-selected="true" id="tabLogin">Đăng nhập</button>
+              <button class="segmented-tab" type="button" role="tab" aria-selected="false" id="tabRegister">Đăng ký</button>
+            </div>
+            <button class="btn btn-icon" type="button" id="btnAuthSettings" data-tooltip="Cài đặt giao diện" aria-label="Cài đặt giao diện"></button>
+          </div>
+
+          <div class="auth-form-heading">
+            <h2 id="authFormTitle">Chào mừng trở lại</h2>
+            <p id="authFormSub">Nhập thông tin tài khoản để đồng bộ tin nhắn chờ và danh sách phòng.</p>
+          </div>
+
+          <div class="auth-alert" id="authAlert" role="alert" hidden>
+            <span id="authAlertIcon"></span>
+            <span id="authAlertText"></span>
+          </div>
+
+          <form class="auth-form" id="authForm" novalidate>
+            <div class="field">
+              <label class="field-label" for="usernameInput">
+                <span>Tên người dùng</span>
+                <span class="tabular-nums" style="color: var(--neutral-9); font-weight: 500;">a-z, 0-9, _</span>
+              </label>
+              <input class="input" id="usernameInput" type="text" maxlength="32" autocomplete="username" spellcheck="false" placeholder="vd: nguyen_an" />
+              <div class="field-error" id="usernameError"></div>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="passwordInput">
+                <span>Mật khẩu</span>
+                <span class="tabular-nums" style="color: var(--neutral-9); font-weight: 500;">8–128 ký tự</span>
+              </label>
+              <div class="input-wrap">
+                <input class="input with-trailing" id="passwordInput" type="password" maxlength="128" autocomplete="current-password" placeholder="Nhập mật khẩu của bạn" />
+                <button class="input-trailing-btn" type="button" id="btnTogglePw" aria-label="Hiện hoặc ẩn mật khẩu"></button>
+              </div>
+              <div class="field-error" id="passwordError"></div>
+            </div>
+
+            <div class="field" id="confirmPwField" hidden>
+              <label class="field-label" for="confirmPwInput">Xác nhận mật khẩu</label>
+              <input class="input" id="confirmPwInput" type="password" maxlength="128" autocomplete="new-password" placeholder="Nhập lại mật khẩu" />
+              <div class="field-error" id="confirmPwError"></div>
+            </div>
+
+            <button class="btn btn-primary auth-submit-btn" type="submit" id="btnAuthSubmit">
+              <span id="authSubmitText">Đăng nhập ngay</span>
+            </button>
+          </form>
+        </section>
+      </div>
+    </main>
+
+    <!-- ==================================================================
+         SCREEN 2: 3-Column Realtime Chat Workspace
+         ================================================================== -->
+    <div class="screen workspace-screen" id="workspaceScreen" hidden>
+      <div class="drawer-backdrop" id="drawerBackdrop"></div>
+
+      <!-- Column 1: Left Navigation & Conversation Sidebar -->
+      <aside class="sidebar" id="leftSidebar" aria-label="Danh sách hội thoại và bạn bè">
+        <header class="sidebar-header">
+          <div class="sidebar-brand">
+            <span class="sidebar-brand-mark" id="sidebarBrandMark"></span>
+            <span>PulseChat</span>
+          </div>
+          <div class="sidebar-header-actions">
+            <button class="btn btn-icon" type="button" id="btnRefreshAll" data-tooltip="Đồng bộ lại dữ liệu" aria-label="Đồng bộ lại dữ liệu"></button>
+          </div>
+        </header>
+
+        <div class="sidebar-search-box">
+          <button class="cmdk-trigger" type="button" id="btnOpenCmdK">
+            <span class="cmdk-trigger-left">
+              <span id="cmdkSearchIcon"></span>
+              <span>Tìm phòng, bạn bè, lệnh...</span>
+            </span>
+            <span class="kbd-hint">Ctrl+K</span>
+          </button>
+        </div>
+
+        <nav class="sidebar-tabs" aria-label="Bộ lọc danh sách">
+          <button class="sidebar-tab active" type="button" data-filter="all">Tất cả</button>
+          <button class="sidebar-tab" type="button" data-filter="friends">Bạn bè</button>
+          <button class="sidebar-tab" type="button" data-filter="groups">Nhóm</button>
+          <button class="sidebar-tab" type="button" data-filter="invites">
+            <span>Lời mời</span>
+            <span class="badge badge-danger" id="inviteTabBadge" hidden>0</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-quick-bar">
+          <button class="btn btn-secondary btn-sm" type="button" id="btnOpenAddFriend"></button>
+          <button class="btn btn-secondary btn-sm" type="button" id="btnOpenCreateGroup"></button>
+        </div>
+
+        <div class="sidebar-list" id="sidebarList" role="list"></div>
+
+        <footer class="sidebar-dock">
+          <div class="sidebar-dock-conn">
+            <span class="conn-pill connected" id="dockConnPill">
+              <span class="conn-pill-dot"></span>
+              <span id="dockConnLabel">Đã kết nối</span>
+            </span>
+            <span class="tabular-nums" style="font-size: 11px; color: var(--neutral-9);" id="dockRttLabel">-- ms</span>
+          </div>
+          <div class="sidebar-dock-user">
+            <div class="dock-profile">
+              <div class="avatar avatar-sm" id="dockAvatar">U<span class="presence-dot online"></span></div>
+              <div class="dock-profile-text">
+                <span class="dock-username" id="dockUsername">user</span>
+                <span class="dock-userid" id="dockUserId">#0</span>
+              </div>
+            </div>
+            <div class="dock-actions">
+              <button class="btn btn-icon" type="button" id="btnToggleSound" data-tooltip="Bật/tắt âm thông báo" aria-label="Bật hoặc tắt âm thông báo"></button>
+              <button class="btn btn-icon" type="button" id="btnOpenSettings" data-tooltip="Cài đặt ( giao diện & thông báo )" aria-label="Cài đặt"></button>
+              <button class="btn btn-icon" type="button" id="btnLogout" data-tooltip="Đăng xuất" aria-label="Đăng xuất"></button>
+            </div>
+          </div>
+        </footer>
+      </aside>
+
+      <!-- Column 2: Center Chat Stage -->
+      <section class="chat-stage" aria-label="Khung trò chuyện chính">
+        <header class="chat-header" id="chatHeader">
+          <div class="chat-header-left">
+            <button class="btn btn-icon mobile-menu-btn" type="button" id="btnMobileSidebar" aria-label="Mở danh sách phòng"></button>
+            <div class="avatar" id="roomHeaderAvatar" hidden></div>
+            <div class="chat-header-titles">
+              <div class="chat-header-name-row">
+                <h2 class="chat-header-name" id="roomHeaderName">Chọn một cuộc trò chuyện</h2>
+                <span class="badge badge-subtle" id="roomHeaderBadge" hidden></span>
+              </div>
+              <span class="chat-header-sub" id="roomHeaderSub">Nhấn Ctrl+K để tìm nhanh bạn bè hoặc tạo nhóm mới</span>
+            </div>
+          </div>
+          <div class="chat-header-actions">
+            <button class="btn btn-icon" type="button" id="btnRoomSearch" data-tooltip="Tìm trong cuộc trò chuyện (Ctrl+F)" aria-label="Tìm tin nhắn" hidden></button>
+            <button class="btn btn-icon" type="button" id="btnRoomInvite" data-tooltip="Mời thành viên vào nhóm" aria-label="Mời thành viên" hidden></button>
+            <button class="btn btn-icon active" type="button" id="btnToggleInspector" data-tooltip="Ẩn/hiện bảng thông tin" aria-label="Ẩn hoặc hiện bảng thành viên" hidden></button>
+          </div>
+        </header>
+
+        <!-- TCP Offline / Reconnecting Banner -->
+        <div class="net-banner" id="workspaceNetBanner" hidden>
+          <div class="net-banner-left">
+            <span id="netBannerIcon"></span>
+            <span id="netBannerText">Mất kết nối máy chủ. Tin nhắn chưa gửi được giữ an toàn.</span>
+          </div>
+          <button class="btn btn-secondary btn-sm" type="button" id="btnNetBannerReconnect">Kết nối ngay</button>
+        </div>
+
+        <!-- In-room Search Bar -->
+        <div class="room-search-bar" id="roomSearchBar" hidden>
+          <span id="roomSearchIcon"></span>
+          <input class="input" id="roomSearchInput" type="text" placeholder="Nhập từ khóa để lọc tin nhắn trong phòng..." />
+          <span class="room-search-count" id="roomSearchCount"></span>
+          <button class="btn btn-icon" type="button" id="btnCloseRoomSearch" aria-label="Đóng tìm kiếm"></button>
+        </div>
+
+        <!-- Virtualized Message Viewport -->
+        <div class="message-viewport" id="messageViewport">
+          <div class="message-list-inner" id="messageListInner"></div>
+        </div>
+
+        <!-- Floating Scroll to Bottom Button -->
+        <button class="scroll-bottom-btn" type="button" id="btnScrollBottom" hidden>
+          <span id="scrollBottomIcon"></span>
+          <span id="scrollBottomLabel">Cuộn xuống cuối</span>
+          <span class="badge" id="scrollBottomBadge" hidden>0</span>
+        </button>
+
+        <!-- Message Composer -->
+        <div class="composer-shell" id="composerShell" hidden>
+          <div class="composer-status-line">
+            <div class="typing-indicator" id="typingIndicator" hidden>
+              <span class="typing-dots"><span></span><span></span><span></span></span>
+              <span id="typingText">Đang hoạt động...</span>
+            </div>
+            <span class="tabular-nums" id="byteCounterLabel" style="margin-left: auto;"></span>
+          </div>
+
+          <div class="composer-box" id="composerBox">
+            <div class="composer-staging" id="composerReplyBar" hidden>
+              <div class="composer-staging-info">
+                <span id="composerReplyIcon"></span>
+                <span class="composer-staging-text" id="composerReplyText"></span>
+              </div>
+              <button class="btn btn-icon" type="button" id="btnCancelReply" aria-label="Hủy trả lời" style="width:24px;height:24px;"></button>
+            </div>
+
+            <div class="composer-staging" id="composerAttachmentBar" hidden>
+              <div class="composer-staging-info">
+                <span id="composerAttachIcon"></span>
+                <span class="composer-staging-text" id="composerAttachText"></span>
+              </div>
+              <button class="btn btn-icon" type="button" id="btnCancelAttach" aria-label="Gỡ tệp đính kèm" style="width:24px;height:24px;"></button>
+            </div>
+
+            <div class="emoji-popover" id="emojiPopover" hidden>
+              <div class="emoji-grid" id="emojiGrid"></div>
+            </div>
+
+            <div class="composer-row">
+              <input type="file" id="fileInput" hidden />
+              <button class="btn btn-icon" type="button" id="btnAttachFile" data-tooltip="Đính kèm ảnh nhỏ hoặc tệp (<= 4 KB)" aria-label="Đính kèm tệp"></button>
+              <textarea class="composer-textarea" id="composerTextarea" rows="1" placeholder="Nhập tin nhắn... (Enter để gửi, Shift+Enter xuống dòng)"></textarea>
+              <button class="btn btn-icon" type="button" id="btnEmojiPicker" data-tooltip="Chèn biểu tượng cảm xúc" aria-label="Biểu tượng cảm xúc"></button>
+              <button class="send-btn" type="button" id="btnSendMsg" data-tooltip="Gửi tin nhắn (Enter)" aria-label="Gửi tin nhắn"></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Column 3: Collapsible Member & Room Inspector -->
+      <aside class="inspector-panel" id="inspectorPanel" aria-label="Thành viên và chi tiết phòng" hidden>
+        <header class="inspector-header">
+          <h3 class="inspector-title" id="inspectorTitle">Thông tin hội thoại</h3>
+          <button class="btn btn-icon" type="button" id="btnCloseInspector" aria-label="Thu gọn bảng thông tin"></button>
+        </header>
+        <div class="inspector-body" id="inspectorBody"></div>
+      </aside>
+    </div>
+
+    <!-- ==================================================================
+         MODALS: Command Palette (Ctrl+K), Add Friend, Create Group, Invite, Settings
+         ================================================================== -->
+    <div class="modal-scrim" id="cmdkModal" hidden>
+      <div class="modal-card cmdk-card" role="dialog" aria-modal="true" aria-label="Tìm kiếm nhanh">
+        <div class="cmdk-input-row">
+          <span id="cmdkModalIcon"></span>
+          <input class="cmdk-input" id="cmdkInput" type="text" placeholder="Tìm bạn bè, nhóm chat, thành viên hoặc thao tác nhanh..." autocomplete="off" />
+          <span class="kbd-hint">Esc</span>
+        </div>
+        <div class="cmdk-results" id="cmdkResults"></div>
+      </div>
+    </div>
+
+    <div class="modal-scrim" id="friendModal" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="friendModalTitle">
+        <div class="modal-header">
+          <h2 class="modal-title" id="friendModalTitle">Kết bạn & Mời tham gia nhóm công khai</h2>
+          <button class="btn btn-icon" type="button" data-close-modal="friendModal" aria-label="Đóng"></button>
+        </div>
+        <div class="modal-body">
+          <form class="field" id="addFriendForm">
+            <label class="field-label" for="addFriendInput">Gửi lời mời kết bạn theo Username</label>
+            <div style="display:flex; gap:8px;">
+              <input class="input" id="addFriendInput" type="text" maxlength="32" placeholder="Nhập username (vd: bob_dev)" />
+              <button class="btn btn-primary" type="submit">Gửi lời mời</button>
+            </div>
+            <div class="field-error" id="addFriendError"></div>
+          </form>
+
+          <div style="border-top: 1px solid var(--border-subtle); padding-top: 12px;">
+            <div class="field-label" style="margin-bottom: 8px;">Lời mời kết bạn đã gửi đi</div>
+            <div id="outgoingRequestsList" style="display:flex; flex-direction:column; gap:6px;"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-scrim" id="createGroupModal" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="createGroupTitle">
+        <div class="modal-header">
+          <h2 class="modal-title" id="createGroupTitle">Tạo nhóm trò chuyện mới</h2>
+          <button class="btn btn-icon" type="button" data-close-modal="createGroupModal" aria-label="Đóng"></button>
+        </div>
+        <form id="createGroupForm">
+          <div class="modal-body">
+            <div class="field">
+              <label class="field-label" for="groupNameInput">Tên nhóm</label>
+              <input class="input" id="groupNameInput" type="text" maxlength="128" placeholder="vd: Đội phát triển hệ thống" />
+              <div class="field-error" id="groupNameError"></div>
+            </div>
+            <div class="field">
+              <label class="field-label" for="groupVisSelect">Quyền mời thành viên (Visibility)</label>
+              <select class="select" id="groupVisSelect">
+                <option value="private" selected>Riêng tư (Private) — Chỉ chủ nhóm được mời thành viên</option>
+                <option value="public">Công khai (Public) — Bất kỳ ai biết ID nhóm đều có thể gửi lời mời</option>
+              </select>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button class="btn btn-ghost" type="button" data-close-modal="createGroupModal">Hủy</button>
+            <button class="btn btn-primary" type="submit">Tạo nhóm</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="modal-scrim" id="groupInviteModal" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="groupInviteTitle">
+        <div class="modal-header">
+          <h2 class="modal-title" id="groupInviteTitle">Mời thành viên vào nhóm</h2>
+          <button class="btn btn-icon" type="button" data-close-modal="groupInviteModal" aria-label="Đóng"></button>
+        </div>
+        <form id="groupInviteForm">
+          <div class="modal-body">
+            <div class="field">
+              <label class="field-label" for="inviteGroupIdInput">Mã nhóm (Group ID)</label>
+              <input class="input tabular-nums" id="inviteGroupIdInput" type="text" placeholder="vd: 1" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="inviteUsernameInput">Username người nhận lời mời</label>
+              <input class="input" id="inviteUsernameInput" type="text" maxlength="32" placeholder="Nhập username hoặc chọn bạn bè bên dưới" />
+              <div class="field-error" id="groupInviteError"></div>
+            </div>
+            <div id="quickInviteFriends" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+          </div>
+          <div class="modal-footer">
+            <button class="btn btn-ghost" type="button" data-close-modal="groupInviteModal">Đóng</button>
+            <button class="btn btn-primary" type="submit">Gửi lời mời</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="modal-scrim" id="settingsModal" hidden>
+      <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+        <div class="modal-header">
+          <h2 class="modal-title" id="settingsModalTitle">Cài đặt giao diện & Trải nghiệm</h2>
+          <button class="btn btn-icon" type="button" data-close-modal="settingsModal" aria-label="Đóng"></button>
+        </div>
+        <div class="modal-body">
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Chế độ màu sắc</span>
+              <span class="setting-desc">Chuyển mượt giữa Tối, Sáng hoặc tự động theo hệ điều hành.</span>
+            </div>
+            <div class="segmented-tabs" id="themeSelector">
+              <button class="segmented-tab active" type="button" data-theme-choice="dark">Tối</button>
+              <button class="segmented-tab" type="button" data-theme-choice="light">Sáng</button>
+              <button class="segmented-tab" type="button" data-theme-choice="system">Hệ thống</button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Màu nhấn chủ đạo (Accent)</span>
+              <span class="setting-desc">Áp dụng cho nút hành động, bong bóng tin gửi đi và viền tiêu điểm.</span>
+            </div>
+            <div class="accent-swatches" id="accentSelector">
+              <button class="swatch-btn active" type="button" data-accent-choice="indigo" style="background:#5b5bd6" aria-label="Indigo"></button>
+              <button class="swatch-btn" type="button" data-accent-choice="violet" style="background:#7c3aed" aria-label="Violet"></button>
+              <button class="swatch-btn" type="button" data-accent-choice="cyan" style="background:#0284c7" aria-label="Cyan"></button>
+              <button class="swatch-btn" type="button" data-accent-choice="emerald" style="background:#059669" aria-label="Emerald"></button>
+              <button class="swatch-btn" type="button" data-accent-choice="rose" style="background:#e11d48" aria-label="Rose"></button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Cỡ chữ hiển thị</span>
+              <span class="setting-desc">Điều chỉnh tỷ lệ chữ toàn ứng dụng phù hợp khoảng cách nhìn.</span>
+            </div>
+            <div class="segmented-tabs" id="fontScaleSelector">
+              <button class="segmented-tab" type="button" data-scale-choice="0.92">Nhỏ</button>
+              <button class="segmented-tab active" type="button" data-scale-choice="1">Chuẩn</button>
+              <button class="segmented-tab" type="button" data-scale-choice="1.08">Lớn</button>
+              <button class="segmented-tab" type="button" data-scale-choice="1.15">Rất lớn</button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Âm thanh thông báo</span>
+              <span class="setting-desc">Phát âm báo nhẹ khi có tin nhắn mới hoặc gửi tin thành công.</span>
+            </div>
+            <button class="toggle-switch" type="button" role="switch" aria-checked="true" id="toggleSoundSetting"></button>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Thông báo màn hình (Desktop Notification)</span>
+              <span class="setting-desc">Hiển thị thông báo hệ thống khi cửa sổ ứng dụng không được focus.</span>
+            </div>
+            <button class="toggle-switch" type="button" role="switch" aria-checked="true" id="toggleNotifySetting"></button>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Giảm hiệu ứng chuyển động (Reduced Motion)</span>
+              <span class="setting-desc">Tắt hoạt ảnh trượt và hiệu ứng chuyển cảnh để tối ưu sự tập trung.</span>
+            </div>
+            <button class="toggle-switch" type="button" role="switch" aria-checked="false" id="toggleMotionSetting"></button>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <span style="font-size: var(--text-xs); color: var(--neutral-9); margin-right: auto;">Tự động lưu bền vững trên thiết bị</span>
+          <button class="btn btn-primary" type="button" data-close-modal="settingsModal">Hoàn tất</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Context Menu, Tooltip & Toast Containers -->
+    <div class="context-menu" id="contextMenu" role="menu" hidden></div>
+    <div class="floating-tooltip" id="floatingTooltip" hidden></div>
+    <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+  </div>
+
+  <script src="js/icons.js"></script>
+  <script src="js/sound.js"></script>
+  <script src="js/protocol_fmt.js"></script>
+  <script src="js/bridge.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

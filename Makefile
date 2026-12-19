@@ -6,13 +6,18 @@ SERVER_ROUTER_DEPS = src/server/core/session.c src/server/core/session.h src/ser
 
 SERVER_ROUTER_OBJS = src/server/net/connection.c src/server/core/session.c src/server/core/rate_limit.c src/server/core/router.c src/server/core/delivery.c src/server/core/delivery_scheduler.c src/server/core/request_cache.c src/server/logging/logger.c src/server/services/auth.c src/server/services/friends.c src/server/services/groups.c src/server/services/messages.c src/server/services/password.c src/server/repos/user_repo.c src/server/repos/friend_repo.c src/server/repos/group_repo.c src/server/repos/message_repo.c src/server/repos/activity_repo.c src/server/db/db.c src/shared/protocol.c src/shared/buffer.c src/shared/frame.c
 
-.PHONY: all server client test test-sanitize test-load coverage clean demo web
+GUI_CFLAGS := $(shell pkg-config --cflags webkit2gtk-4.1 gtk+-3.0 libnotify 2>/dev/null)
+GUI_LIBS := $(shell pkg-config --libs webkit2gtk-4.1 gtk+-3.0 libnotify 2>/dev/null)
+
+.PHONY: all server client gui test test-sanitize test-load coverage clean demo web
 
 all: server client
 
 server: bin/chat-server
 
 client: bin/chat-client
+
+gui: bin/chat-gui
 
 web: server
 	python3 web/gateway.py
@@ -112,6 +117,9 @@ bin/chat-server-sanitize: src/server/main.c src/server/net/listener.c src/server
 
 bin/chat-client: src/client/main.c src/client/transport.c src/client/transport.h src/shared/protocol.c src/shared/protocol.h src/shared/buffer.c src/shared/buffer.h src/shared/frame.c src/shared/frame.h src/shared/limits.h | bin
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/client/main.c src/client/transport.c src/shared/protocol.c src/shared/buffer.c src/shared/frame.c $(LDFLAGS) -lcjson $(LDLIBS) -o $@
+
+bin/chat-gui: src/client_gui/main.c src/client_gui/gui_bridge.c src/client_gui/gui_bridge.h src/shared/protocol.c src/shared/protocol.h src/shared/buffer.c src/shared/buffer.h src/shared/frame.c src/shared/frame.h src/shared/limits.h | bin
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(GUI_CFLAGS) src/client_gui/main.c src/client_gui/gui_bridge.c src/shared/protocol.c src/shared/buffer.c src/shared/frame.c $(LDFLAGS) $(GUI_LIBS) -lcjson -lpthread $(LDLIBS) -o $@
 
 bin/test-buffer: tests/unit/test_buffer.c src/shared/buffer.c src/shared/buffer.h src/shared/limits.h | bin
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/unit/test_buffer.c src/shared/buffer.c $(LDFLAGS) $(LDLIBS) -o $@
@@ -363,4 +371,4 @@ bin:
 	mkdir -p "$@"
 
 clean:
-	$(RM) bin/chat-server bin/chat-server-sanitize bin/chat-client bin/test-buffer bin/test-buffer-sanitize bin/test-frame bin/test-frame-sanitize bin/test-listener bin/test-listener-sanitize bin/test-connection bin/test-connection-sanitize bin/test-client-transport bin/test-client-transport-sanitize bin/test-protocol bin/test-protocol-sanitize bin/test-db bin/test-db-sanitize bin/test-password bin/test-password-sanitize bin/test-user-repo bin/test-user-repo-sanitize bin/test-activity-repo bin/test-activity-repo-sanitize bin/test-logger bin/test-logger-sanitize bin/test-server-lifecycle bin/test-server-lifecycle-sanitize bin/test-load-benchmark bin/test-load-benchmark-sanitize bin/test-demo-scenarios bin/test-demo-scenarios-sanitize bin/test-auth bin/test-auth-sanitize bin/test-session bin/test-session-sanitize bin/test-login bin/test-login-sanitize bin/test-logout bin/test-logout-sanitize bin/test-friend-repo bin/test-friend-repo-sanitize bin/test-friend-request bin/test-friend-request-sanitize bin/test-friend-request-list bin/test-friend-request-list-sanitize bin/test-friend-request-accept bin/test-friend-request-accept-sanitize bin/test-friend-request-reject bin/test-friend-request-reject-sanitize bin/test-friend-remove bin/test-friend-remove-sanitize bin/test-friend-list bin/test-friend-list-sanitize bin/test-presence bin/test-presence-sanitize bin/test-message-repo bin/test-message-repo-sanitize bin/test-message-send bin/test-message-send-sanitize bin/test-message-ack bin/test-message-ack-sanitize bin/test-message-history bin/test-message-history-sanitize bin/test-delivery-tracker bin/test-delivery-tracker-sanitize bin/test-delivery-scheduler bin/test-delivery-scheduler-sanitize bin/test-delivery-retry bin/test-delivery-retry-sanitize bin/test-delivery-e2e bin/test-delivery-e2e-sanitize bin/test-group-repo bin/test-group-repo-sanitize bin/test-group-invites bin/test-group-invites-sanitize bin/test-group-membership bin/test-group-membership-sanitize bin/test-group-messages bin/test-group-messages-sanitize bin/test-group-e2e bin/test-group-e2e-sanitize bin/test-system-load bin/test-system-load-sanitize
+	$(RM) bin/chat-server bin/chat-server-sanitize bin/chat-client bin/chat-gui bin/test-buffer bin/test-buffer-sanitize bin/test-frame bin/test-frame-sanitize bin/test-listener bin/test-listener-sanitize bin/test-connection bin/test-connection-sanitize bin/test-client-transport bin/test-client-transport-sanitize bin/test-protocol bin/test-protocol-sanitize bin/test-db bin/test-db-sanitize bin/test-password bin/test-password-sanitize bin/test-user-repo bin/test-user-repo-sanitize bin/test-activity-repo bin/test-activity-repo-sanitize bin/test-logger bin/test-logger-sanitize bin/test-server-lifecycle bin/test-server-lifecycle-sanitize bin/test-load-benchmark bin/test-load-benchmark-sanitize bin/test-demo-scenarios bin/test-demo-scenarios-sanitize bin/test-auth bin/test-auth-sanitize bin/test-session bin/test-session-sanitize bin/test-login bin/test-login-sanitize bin/test-logout bin/test-logout-sanitize bin/test-friend-repo bin/test-friend-repo-sanitize bin/test-friend-request bin/test-friend-request-sanitize bin/test-friend-request-list bin/test-friend-request-list-sanitize bin/test-friend-request-accept bin/test-friend-request-accept-sanitize bin/test-friend-request-reject bin/test-friend-request-reject-sanitize bin/test-friend-remove bin/test-friend-remove-sanitize bin/test-friend-list bin/test-friend-list-sanitize bin/test-presence bin/test-presence-sanitize bin/test-message-repo bin/test-message-repo-sanitize bin/test-message-send bin/test-message-send-sanitize bin/test-message-ack bin/test-message-ack-sanitize bin/test-message-history bin/test-message-history-sanitize bin/test-delivery-tracker bin/test-delivery-tracker-sanitize bin/test-delivery-scheduler bin/test-delivery-scheduler-sanitize bin/test-delivery-retry bin/test-delivery-retry-sanitize bin/test-delivery-e2e bin/test-delivery-e2e-sanitize bin/test-group-repo bin/test-group-repo-sanitize bin/test-group-invites bin/test-group-invites-sanitize bin/test-group-membership bin/test-group-membership-sanitize bin/test-group-messages bin/test-group-messages-sanitize bin/test-group-e2e bin/test-group-e2e-sanitize bin/test-system-load bin/test-system-load-sanitize
